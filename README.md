@@ -11,6 +11,20 @@ Feel free to file issues or ask questions on our [issue tracker](https://github.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md)
 
+### Building the release asset
+
+Apiiro's extractor image downloads `pls.tar` from this fork's releases, extracts it, and starts `python/Microsoft.Python.LanguageServer.dll` with `dotnet --roll-forward Major` on both amd64 and arm64. Publish it portable, not for one runtime: the five projects that make up the server pin `RuntimeIdentifier` to `linux-x64`, and a runtime-specific build (1.10 to 1.12 used `-r win-x64`) makes x64-only assemblies that an arm64 runtime refuses to load.
+
+From the repository root:
+
+```
+dotnet publish src/LanguageServer/Impl -c Release --self-contained false -p:RuntimeIdentifier= -p:PlatformTarget=AnyCPU -p:UseAppHost=false -o out/python
+file out/python/Microsoft.Python.*.dll
+cd out && COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -cf pls.tar python
+```
+
+`file` must report every assembly as `PE32 ... Intel 80386 Mono/.Net assembly` (AnyCPU), not `PE32+ ... x86-64`. The tar flags are for macOS bsdtar and keep AppleDouble entries and extended attributes out of the archive. Upload `pls.tar` as the release asset, then update the sha256 its consumer pins.
+
 
 ## Troubleshooting and known issues
 
