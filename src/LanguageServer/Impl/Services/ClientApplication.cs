@@ -13,6 +13,7 @@
 // See the Apache Version 2.0 License for specific language governing
 // permissions and limitations under the License.
 
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Python.Core.Services;
@@ -27,12 +28,21 @@ namespace Microsoft.Python.LanguageServer.Services {
         }
 
         public Task NotifyAsync(string targetName, params object[] arguments)
-            => arguments != null && arguments.Length > 0 
+            => NotifyUnlessConnectionClosedAsync(() => arguments != null && arguments.Length > 0
                 ?  _rpc.NotifyAsync(targetName, arguments)
-                :  _rpc.NotifyAsync(targetName);
+                :  _rpc.NotifyAsync(targetName));
 
         public Task NotifyWithParameterObjectAsync(string targetName, object argument = null)
-            => _rpc.NotifyWithParameterObjectAsync(targetName, argument);
+            => NotifyUnlessConnectionClosedAsync(() => _rpc.NotifyWithParameterObjectAsync(targetName, argument));
+
+        // Analysis, logging and diagnostics can still notify while the server exits, after the client connection is closed.
+        private static async Task NotifyUnlessConnectionClosedAsync(Func<Task> notify) {
+            try {
+                await notify();
+            } catch (ObjectDisposedException) {
+            } catch (ConnectionLostException) {
+            }
+        }
 
         public Task<TResult> InvokeWithParameterObjectAsync<TResult>(string targetName, object argument = null, CancellationToken cancellationToken = default)
             => _rpc.InvokeWithParameterObjectAsync<TResult>(targetName, argument, cancellationToken);
