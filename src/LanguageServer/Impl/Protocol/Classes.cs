@@ -168,6 +168,12 @@ namespace Microsoft.Python.LanguageServer.Protocol {
         /// and <see cref="InitializeParams.rootPath"/>.
         /// </remarks>
         public string rootPathOverride;
+
+        /// <summary>
+        /// Largest closed file, in bytes, that a references search loads as a candidate.
+        /// Zero or less means no limit.
+        /// </summary>
+        public long referenceSearchMaxFileSize;
     }
 
     [Serializable]

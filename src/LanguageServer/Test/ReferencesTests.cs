@@ -183,6 +183,28 @@ y = x
         }
 
         [TestMethod, Priority(0)]
+        public async Task ClosedFileOverMaxSizeIsNotSearched() {
+            const string code = @"
+x = 1
+y = x
+";
+            const string smallCode = @"
+from module import x
+y = x
+";
+            var largeCode = smallCode + new string('#', 1000) + Environment.NewLine;
+            var smallUri = await TestData.CreateTestSpecificFileAsync("module2.py", smallCode);
+            var largeUri = await TestData.CreateTestSpecificFileAsync("module3.py", largeCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services, maxCandidateFileSize: 500);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
+
+            refs.Should().Contain(r => r.uri == smallUri);
+            refs.Should().NotContain(r => r.uri == largeUri);
+        }
+
+        [TestMethod, Priority(0)]
         public async Task NestedClosedFiles() {
             const string code = @"
 x = 1
