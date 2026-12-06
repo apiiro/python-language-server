@@ -38,9 +38,11 @@ namespace Microsoft.Python.LanguageServer.Sources {
     internal sealed class ReferenceSource {
         private const int FindReferencesAnalysisTimeout = 10000;
         private readonly IServiceContainer _services;
+        private readonly long _maxCandidateFileSize;
 
-        public ReferenceSource(IServiceContainer services) {
+        public ReferenceSource(IServiceContainer services, long maxCandidateFileSize = 0) {
             _services = services;
+            _maxCandidateFileSize = maxCandidateFileSize;
         }
 
         public async Task<Reference[]> FindAllReferencesAsync(Uri uri, SourceLocation location, ReferenceSearchOptions options, CancellationToken cancellationToken = default) {
@@ -130,13 +132,21 @@ namespace Microsoft.Python.LanguageServer.Sources {
                         continue;
                     }
 
+                    long? fileSize = null;
+                    if (_maxCandidateFileSize > 0) {
+                        fileSize = fs.FileSize(filePath);
+                        if (fileSize > _maxCandidateFileSize) {
+                            continue;
+                        }
+                    }
+
                     var content = fs.ReadTextWithRetry(filePath);
                     if (content == null) {
                         continue;
                     }
 
                     if (content.Contains(name)) {
-                        files.Add((uri, fs.FileSize(filePath)));
+                        files.Add((uri, fileSize ?? fs.FileSize(filePath)));
                     }
                 } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
