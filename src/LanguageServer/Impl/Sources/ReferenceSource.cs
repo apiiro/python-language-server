@@ -132,8 +132,12 @@ namespace Microsoft.Python.LanguageServer.Sources {
                         continue;
                     }
 
-                    if (_maxCandidateFileSize > 0 && fs.FileSize(filePath) > _maxCandidateFileSize) {
-                        continue;
+                    long? fileSize = null;
+                    if (_maxCandidateFileSize > 0) {
+                        fileSize = fs.FileSize(filePath);
+                        if (fileSize > _maxCandidateFileSize) {
+                            continue;
+                        }
                     }
 
                     var content = fs.ReadTextWithRetry(filePath);
@@ -142,7 +146,7 @@ namespace Microsoft.Python.LanguageServer.Sources {
                     }
 
                     if (content.Contains(name)) {
-                        files.Add((uri, fs.FileSize(filePath)));
+                        files.Add((uri, fileSize ?? fs.FileSize(filePath)));
                     }
                 } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
