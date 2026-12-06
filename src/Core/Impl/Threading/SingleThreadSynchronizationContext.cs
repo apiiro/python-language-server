@@ -41,11 +41,12 @@ namespace Microsoft.Python.Core.Threading {
                 if (_cts.IsCancellationRequested) {
                     break;
                 }
+
+                // Reset before draining, so a Post that lands after the last dequeue leaves the event set for the next Wait.
+                _workAvailable.Reset();
                 while (_queue.TryDequeue(out var entry)) {
                     entry.callback(entry.state);
                 }
-
-                _workAvailable.Reset();
             }
         }
     }
