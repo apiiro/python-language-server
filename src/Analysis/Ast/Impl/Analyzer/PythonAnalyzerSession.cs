@@ -272,8 +272,10 @@ namespace Microsoft.Python.Analysis.Analyzer {
                         _progress.ReportRemaining(_walker.Remaining);
                     }
                     _runningTasks--;
-                    ace?.Signal();
                 }
+
+                // Signal outside the lock: the last signal resumes StartAsync inline, which takes the analyzer lock.
+                ace?.Signal();
             }
         }
 
