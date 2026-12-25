@@ -52,11 +52,14 @@ namespace Microsoft.Python.Analysis.Tests {
             var trigger = rdt.OpenDocument(TestData.GetTestSpecificUri("trigger.py"), "x = 0\n");
             await CompletesAsync(analyzer.WaitForCompleteAnalysisAsync(), analyzerLock, "Initial analysis");
 
+            var windows = 0;
             for (var round = 1; round <= 10; round++) {
                 var text = $"x = {round}\n";
                 progress.ArmOnce(() => {
                     Task.Run(() => trigger.Update(new[] { DocumentChange.ReplaceAll(text) })).DoNotWait();
-                    WaitUntilHeldByAnotherThread(analyzerLock, TimeSpan.FromSeconds(5));
+                    if (WaitUntilHeldByAnotherThread(analyzerLock, TimeSpan.FromSeconds(5))) {
+                        Interlocked.Increment(ref windows);
+                    }
                 });
 
                 foreach (var b in big) {
@@ -75,7 +78,9 @@ namespace Microsoft.Python.Analysis.Tests {
                 await CompletesAsync(analyzer.WaitForCompleteAnalysisAsync(), analyzerLock, $"Round {round}: complete analysis");
             }
 
+            TestContext.WriteLine($"Sessions ended with a document change: {progress.Fired}. The change held the analyzer lock in {windows} of them.");
             progress.Fired.Should().BeGreaterThan(0, $"the test must change a document while a session ends (progress begun {progress.Begun}, ended {progress.Ended})");
+            windows.Should().BeGreaterThan(0, $"the document change must hold the analyzer lock while a session ends in at least one of {progress.Fired} rounds");
         }
 
         private static string Module(int round, int functions) {
@@ -103,8 +108,8 @@ namespace Microsoft.Python.Analysis.Tests {
             Assert.Fail($"{what} did not complete within {CompletionTimeout.TotalSeconds} s. Analyzer lock free: {lockFree}.");
         }
 
-        // Returns once another thread has held the lock for 100 ms in a row.
-        private static void WaitUntilHeldByAnotherThread(object lockObject, TimeSpan timeout) {
+        // True once another thread has held the lock for 100 ms in a row; false on timeout.
+        private static bool WaitUntilHeldByAnotherThread(object lockObject, TimeSpan timeout) {
             var deadline = DateTime.UtcNow + timeout;
             var heldSince = default(DateTime?);
             while (DateTime.UtcNow < deadline) {
@@ -116,11 +121,12 @@ namespace Microsoft.Python.Analysis.Tests {
                         heldSince = DateTime.UtcNow;
                     }
                     if (DateTime.UtcNow - heldSince.Value >= TimeSpan.FromMilliseconds(100)) {
-                        return;
+                        return true;
                     }
                 }
                 Thread.Sleep(2);
             }
+            return false;
         }
 
         private sealed class PausingProgressService : IProgressService {
