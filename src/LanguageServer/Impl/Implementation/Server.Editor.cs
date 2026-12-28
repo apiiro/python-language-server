@@ -112,7 +112,7 @@ namespace Microsoft.Python.LanguageServer.Implementation {
             var uri = @params.textDocument.uri;
             _log?.Log(TraceEventType.Verbose, $"References in {uri} at {@params.position}");
             var maxCandidateFileSize = _initParams?.initializationOptions?.referenceSearchMaxFileSize ?? 0;
-            return new ReferenceSource(Services, maxCandidateFileSize).FindAllReferencesAsync(uri, @params.position, ReferenceSearchOptions.All, cancellationToken);
+            return new ReferenceSource(Services, maxCandidateFileSize, _fileIdentifiers).FindAllReferencesAsync(uri, @params.position, ReferenceSearchOptions.All, cancellationToken);
         }
 
         public Task<DocumentHighlight[]> DocumentHighlight(ReferencesParams @params, CancellationToken cancellationToken) {

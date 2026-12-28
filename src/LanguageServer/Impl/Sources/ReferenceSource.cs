@@ -39,10 +39,12 @@ namespace Microsoft.Python.LanguageServer.Sources {
         private const int FindReferencesAnalysisTimeout = 10000;
         private readonly IServiceContainer _services;
         private readonly long _maxCandidateFileSize;
+        private readonly FileIdentifierCache _fileIdentifiers;
 
-        public ReferenceSource(IServiceContainer services, long maxCandidateFileSize = 0) {
+        public ReferenceSource(IServiceContainer services, long maxCandidateFileSize = 0, FileIdentifierCache fileIdentifiers = null) {
             _services = services;
             _maxCandidateFileSize = maxCandidateFileSize;
+            _fileIdentifiers = fileIdentifiers ?? new FileIdentifierCache(services.GetService<IFileSystem>());
         }
 
         public async Task<Reference[]> FindAllReferencesAsync(Uri uri, SourceLocation location, ReferenceSearchOptions options, CancellationToken cancellationToken = default) {
@@ -115,6 +117,7 @@ namespace Microsoft.Python.LanguageServer.Sources {
 
             var interpreterPaths = interpreter.ModuleResolution.InterpreterPaths;
             var files = new List<(Uri, long)>();
+            var identifiers = FileIdentifierCache.GetIdentifiers(name);
 
             foreach (var filePath in fs.GetFiles(root, "*.py", SearchOption.AllDirectories).Select(Path.GetFullPath)) {
                 try {
@@ -140,12 +143,7 @@ namespace Microsoft.Python.LanguageServer.Sources {
                         }
                     }
 
-                    var content = fs.ReadTextWithRetry(filePath);
-                    if (content == null) {
-                        continue;
-                    }
-
-                    if (content.Contains(name)) {
+                    if (_fileIdentifiers.ContainsAll(filePath, identifiers)) {
                         files.Add((uri, fileSize ?? fs.FileSize(filePath)));
                     }
                 } catch (IOException) { } catch (UnauthorizedAccessException) { }
