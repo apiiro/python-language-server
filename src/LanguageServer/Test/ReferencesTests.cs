@@ -205,6 +205,50 @@ y = x
         }
 
         [TestMethod, Priority(0)]
+        public async Task ClosedFileWithNameInsideLongerWordIsNotLoaded() {
+            const string code = @"
+x = 1
+y = x
+";
+            const string referencingCode = @"
+from module import x
+y = x
+";
+            var referencingUri = await TestData.CreateTestSpecificFileAsync("module2.py", referencingCode);
+            var unrelatedUri = await TestData.CreateTestSpecificFileAsync("module3.py", "xylophone = 1");
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
+
+            refs.Should().Contain(r => r.uri == referencingUri);
+            Services.GetService<IRunningDocumentTable>().GetDocument(unrelatedUri).Should().BeNull();
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ClosedFileIsSearchedAgainAfterItChanged() {
+            const string code = @"
+x = 1
+y = x
+";
+            const string referencingCode = @"
+from module import x
+y = x
+";
+            var changedUri = await TestData.CreateTestSpecificFileAsync("module2.py", "z = 1");
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
+            refs.Should().NotContain(r => r.uri == changedUri);
+
+            File.WriteAllText(changedUri.LocalPath, referencingCode);
+            File.SetLastWriteTimeUtc(changedUri.LocalPath, DateTime.UtcNow.AddSeconds(5));
+            refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
+            refs.Should().Contain(r => r.uri == changedUri);
+        }
+
+        [TestMethod, Priority(0)]
         public async Task NestedClosedFiles() {
             const string code = @"
 x = 1

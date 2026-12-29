@@ -174,6 +174,12 @@ namespace Microsoft.Python.LanguageServer.Protocol {
         /// Zero or less means no limit.
         /// </summary>
         public long referenceSearchMaxFileSize;
+
+        /// <summary>
+        /// Skips indexing the symbols of the workspace and of libraries, for clients that
+        /// don't request symbols. Symbol requests and import suggestions then cover only opened files.
+        /// </summary>
+        public bool disableSymbolIndex;
     }
 
     [Serializable]

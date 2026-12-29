@@ -50,6 +50,7 @@ namespace Microsoft.Python.LanguageServer.Implementation {
         private IRunningDocumentTable _rdt;
         private ILogger _log;
         private IIndexManager _indexManager;
+        private FileIdentifierCache _fileIdentifiers;
         private PythonAnalyzer _analyzer;
 
         private InitializeParams _initParams;
@@ -172,14 +173,17 @@ namespace Microsoft.Python.LanguageServer.Implementation {
                 : Resources.InitializingForPythonInterpreter.FormatInvariant(_interpreter.Configuration.InterpreterPath));
 
             var fileSystem = _services.GetService<IFileSystem>();
+            _fileIdentifiers = new FileIdentifierCache(fileSystem);
             _indexManager = new IndexManager(fileSystem, _interpreter.LanguageVersion, Root,
                                             initializationOptions?.includeFiles,
                                             initializationOptions?.excludeFiles,
                                             _services.GetService<IIdleTimeService>());
 
-            _indexManager.IndexWorkspace().DoNotWait();
-            _analyzer.AnalysisComplete += IndexLibraries;
-            _disposableBag.Add(() => _analyzer.AnalysisComplete -= IndexLibraries);
+            if (initializationOptions?.disableSymbolIndex != true) {
+                _indexManager.IndexWorkspace().DoNotWait();
+                _analyzer.AnalysisComplete += IndexLibraries;
+                _disposableBag.Add(() => _analyzer.AnalysisComplete -= IndexLibraries);
+            }
             _services.AddService(_indexManager);
             _disposableBag.Add(_indexManager);
 
