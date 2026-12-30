@@ -30,7 +30,7 @@ namespace Microsoft.Python.LanguageServer.Services {
             _clientApp = clientApp;
         }
 
-        public TraceEventType LogLevel { get; set; } = TraceEventType.Error;
+        public TraceEventType LogLevel { get; set; } = TraceEventType.Warning;
         public void Log(TraceEventType eventType, string message)
             => LogMessageAsync(message, eventType).DoNotWait();
         public void Log(TraceEventType eventType, IFormattable message)

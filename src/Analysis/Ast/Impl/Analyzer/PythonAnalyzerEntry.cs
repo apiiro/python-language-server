@@ -81,6 +81,14 @@ namespace Microsoft.Python.Analysis.Analyzer {
             }
         }
 
+        public bool IsAnalysisPending {
+            get {
+                lock (_syncObj) {
+                    return !_analysisTcs.Task.IsCompleted;
+                }
+            }
+        }
+
         public bool NotAnalyzed => PreviousAnalysis is EmptyAnalysis && Module.ModuleType != ModuleType.Specialized && Module.ModuleType != ModuleType.Builtins;
 
         public PythonAnalyzerEntry(EmptyAnalysis emptyAnalysis) {

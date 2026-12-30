@@ -14,19 +14,26 @@
 // permissions and limitations under the License.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Python.Analysis.Analyzer;
+using Microsoft.Python.Analysis.Diagnostics;
 using Microsoft.Python.Analysis.Documents;
+using Microsoft.Python.Core.Logging;
 using Microsoft.Python.Core.Text;
 using Microsoft.Python.LanguageServer.Sources;
 using Microsoft.Python.LanguageServer.Tests.FluentAssertions;
 using Microsoft.Python.Parsing.Tests;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using NSubstitute;
 using TestUtilities;
+using Stopwatch = System.Diagnostics.Stopwatch;
+using TraceEventType = System.Diagnostics.TraceEventType;
 
 namespace Microsoft.Python.LanguageServer.Tests {
     [TestClass]
@@ -324,6 +331,103 @@ class Order:
 
             var orderRefs = await rs.FindAllReferencesAsync(ordersUri, new SourceLocation(4, 7), ReferenceSearchOptions.All);
             orderRefs.Where(r => r.uri == usersUri).Select(r => r.range.start.line).Should().Equal(1, 4, 5);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ClosedFilesThatImportEachOther() {
+            const string code = @"
+class User:
+    pass
+
+class Order:
+    pass
+";
+            // Each file gets one of the classes through the other file, so one of them misses a class until the loop is analyzed again.
+            var functions = string.Concat(Enumerable.Range(0, 500).Select(i => $"def f{i}(a, b):\n    return a + b\n"));
+            var usersCode = "from module import Order\nfrom orders import User\n" + functions + "def owner(order: Order) -> User:\n    return User()\n";
+            var ordersCode = "from module import User\nfrom users import Order\n" + functions + "def last(user: User) -> Order:\n    return Order()\n";
+            var usersUri = await TestData.CreateTestSpecificFileAsync("users.py", usersCode);
+            var ordersUri = await TestData.CreateTestSpecificFileAsync("orders.py", ordersCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var userRefs = rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+            var orderRefs = rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(5, 7), ReferenceSearchOptions.All);
+            await Task.WhenAll(userRefs, orderRefs);
+
+            userRefs.Result.Where(r => r.uri == usersUri).Select(r => r.range.start.line).Should().Equal(1, 1002, 1003);
+            orderRefs.Result.Where(r => r.uri == ordersUri).Select(r => r.range.start.line).Should().Equal(1, 1002, 1003);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task OpenedFileInImportLoop() {
+            var functions = string.Concat(Enumerable.Range(0, 500).Select(i => $"def f{i}(a, b):\n    return a + b\n"));
+            var usersCode = "from orders import Order\nclass User:\n    pass\n" + functions + "def last(user: User) -> Order:\n    return Order()\n";
+            var ordersCode = "from users import User\nclass Order:\n    pass\n" + functions + "def owner(order: Order) -> User:\n    return User()\n";
+            var usersUri = await TestData.CreateTestSpecificFileAsync("users.py", usersCode);
+            var ordersUri = await TestData.CreateTestSpecificFileAsync("orders.py", ordersCode);
+
+            await CreateServicesAsync(PythonVersions.LatestAvailable3X, TestData.GetDefaultModulePath());
+            Services.GetService<IRunningDocumentTable>().OpenDocument(usersUri, usersCode);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(usersUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == ordersUri).Select(r => r.range.start.line).Should().Equal(0, 1003, 1004);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task AllWaitsOfRequestShareTimeLimit() {
+            const int timeLimit = 2000;
+            const string code = "class User:\n    pass\nuser = User()\n";
+            await TestData.CreateTestSpecificFileAsync("last.py", "from module import User\ndef last(user: User):\n    pass\n");
+            var (diagnostics, _) = await CreateServicesWithSubstitutesAsync();
+            var module = Services.GetService<IRunningDocumentTable>().OpenDocument(TestData.GetDefaultModuleUri(), code);
+            await GetDocumentAnalysisAsync(module);
+
+            using (var resume = new ManualResetEventSlim()) {
+                // The open file is analyzed again and this doesn't end, so the closed file isn't analyzed either.
+                PauseAnalysis(diagnostics, module.Uri, resume);
+                module.Update(new[] { DocumentChange.ReplaceAll(code + "\n") });
+
+                var rs = new ReferenceSource(Services, analysisTimeout: timeLimit);
+                var elapsed = Stopwatch.StartNew();
+                var refs = await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
+                elapsed.ElapsedMilliseconds.Should().BeInRange(timeLimit - 100, timeLimit * 3 / 2);
+                refs.Select(r => (r.uri, r.range.start.line)).Should().Equal((module.Uri, 0), (module.Uri, 2));
+
+                resume.Set();
+                await Services.GetService<IPythonAnalyzer>().WaitForCompleteAnalysisAsync();
+            }
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ClosedFilesThatAreNotReadyInTime() {
+            const int timeLimit = 3000;
+            const string code = "class User:\n    pass\nclass Order:\n    pass\n";
+            var usersUri = await TestData.CreateTestSpecificFileAsync("users.py", "from module import User\nuser = User()\n");
+            var ordersUri = await TestData.CreateTestSpecificFileAsync("orders.py", "from module import Order\norder = Order()\n");
+            var (diagnostics, log) = await CreateServicesWithSubstitutesAsync();
+            var module = Services.GetService<IRunningDocumentTable>().OpenDocument(TestData.GetDefaultModuleUri(), code);
+            await GetDocumentAnalysisAsync(module);
+
+            using (var resume = new ManualResetEventSlim()) {
+                PauseAnalysis(diagnostics, usersUri, resume);
+                PauseAnalysis(diagnostics, ordersUri, resume);
+                var rs = new ReferenceSource(Services, analysisTimeout: timeLimit);
+                await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
+                log.Received(1).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 1.")));
+
+                // The analysis is late already, so the next request doesn't wait long for the file that it loads.
+                var elapsed = Stopwatch.StartNew();
+                await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(3, 7), ReferenceSearchOptions.All);
+                elapsed.ElapsedMilliseconds.Should().BeLessThan(timeLimit * 2 / 3);
+
+                resume.Set();
+                await Services.GetService<IPythonAnalyzer>().WaitForCompleteAnalysisAsync();
+                var refs = await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
+                refs.Select(r => (r.uri, r.range.start.line)).Should().Equal((module.Uri, 0), (usersUri, 0), (usersUri, 1));
+                log.Received(1).Log(TraceEventType.Warning, Arg.Any<string>());
+            }
         }
 
         [TestMethod, Priority(0)]
@@ -1096,5 +1200,20 @@ del (func1, func2)
             refs[1].range.Should().Be(7, 12, 7, 17);
             refs[1].uri.Should().Be(analysis.Document.Uri);
         }
+
+        private async Task<(IDiagnosticsService, ILogger)> CreateServicesWithSubstitutesAsync() {
+            var diagnostics = Substitute.For<IDiagnosticsService>();
+            var log = Substitute.For<ILogger>();
+            var sm = CreateServiceManager();
+            sm.AddService(diagnostics, typeof(IDiagnosticsService)).AddService(log, typeof(ILogger));
+            await CreateServicesAsync(TestData.GetTestSpecificRootPath(), PythonVersions.LatestAvailable3X, null, sm);
+            return (diagnostics, log);
+        }
+
+        // The analyzer sends diagnostics right before it reports that the file is analyzed.
+        private static void PauseAnalysis(IDiagnosticsService diagnostics, Uri uri, ManualResetEventSlim resume)
+            => diagnostics
+                .When(d => d.Replace(uri, Arg.Any<IEnumerable<DiagnosticsEntry>>(), DiagnosticSource.Linter))
+                .Do(_ => resume.Wait(TimeSpan.FromSeconds(30)));
     }
 }

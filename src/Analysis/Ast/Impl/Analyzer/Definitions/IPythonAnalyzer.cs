@@ -25,6 +25,19 @@ using Microsoft.Python.Parsing.Ast;
 namespace Microsoft.Python.Analysis.Analyzer {
     public interface IPythonAnalyzer {
         Task WaitForCompleteAnalysisAsync(CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Waits until the analysis of all modules is complete, but no longer than the given time in milliseconds.
+        /// Analysis of some code never completes. If the wait runs out, next calls don't wait again until the analysis completes.
+        /// </summary>
+        /// <returns>True if the analysis is complete.</returns>
+        Task<bool> WaitForCompleteAnalysisAsync(int waitTime, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Number of user files that have to be analyzed, for the first time or again.
+        /// </summary>
+        int GetPendingUserFilesCount();
+
         /// <summary>
         /// Schedules module for analysis. Module will be scheduled if version of AST is greater than the one used to get previous analysis
         /// </summary>

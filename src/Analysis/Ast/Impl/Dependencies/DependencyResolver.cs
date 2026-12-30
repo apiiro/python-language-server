@@ -141,6 +141,15 @@ namespace Microsoft.Python.Analysis.Dependencies {
             }
         }
 
+        public ImmutableArray<TValue> GetPendingValues() {
+            lock (_syncObj) {
+                return ImmutableArray<TValue>.Create(_vertices
+                    .Where(v => v != null && (v.IsPending || !v.IsWalked))
+                    .Select(v => v.Value)
+                    .ToArray());
+            }
+        }
+
         private void Update(in TKey key, in TValue value, in bool isRoot, in ImmutableArray<TKey> incomingKeys, in int index) {
             var version = Interlocked.Increment(ref _version);
 

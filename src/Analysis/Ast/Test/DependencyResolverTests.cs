@@ -654,6 +654,26 @@ namespace Microsoft.Python.Analysis.Tests {
         }
 
         [TestMethod]
+        public async Task GetPendingValues_Loop() {
+            var resolver = new DependencyResolver<string, string>();
+            resolver.ChangeValue("A", "A:B", true, "B");
+            resolver.ChangeValue("B", "B:A", true, "A");
+            resolver.GetPendingValues().Should().BeEquivalentTo("A:B", "B:A");
+
+            // Both values are walked twice and they are pending until the second time.
+            var pending = new List<int>();
+            var walker = resolver.CreateWalker();
+            while (walker.Remaining > 0) {
+                var node = await walker.GetNextAsync(default);
+                node.MarkWalked();
+                node.MoveNext();
+                pending.Add(resolver.GetPendingValues().Count);
+            }
+
+            pending.Should().Equal(2, 2, 1, 0);
+        }
+
+        [TestMethod]
         public async Task ChangeValue_Skip() {
             var resolver = new DependencyResolver<string, string>();
             resolver.ChangeValue("A", "A:B", true, "B");

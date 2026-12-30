@@ -49,6 +49,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
         private PythonAnalyzerSession _currentSession;
         private PythonAnalyzerSession _nextSession;
         private bool _forceGCOnNextSession;
+        private Task _lateAnalysis; // Wait for its completion has run out.
 
         public PythonAnalyzer(IServiceContainer services) {
             _services = services;
@@ -69,6 +70,38 @@ namespace Microsoft.Python.Analysis.Analyzer {
         public Task WaitForCompleteAnalysisAsync(CancellationToken cancellationToken = default)
             => _analysisCompleteEvent.WaitAsync(cancellationToken);
 
+        public async Task<bool> WaitForCompleteAnalysisAsync(int waitTime, CancellationToken cancellationToken) {
+            var completion = _analysisCompleteEvent.WaitAsync();
+            if (completion.IsCompleted || completion == Volatile.Read(ref _lateAnalysis)) {
+                return completion.IsCompleted;
+            }
+
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)) {
+                await Task.WhenAny(completion, Task.Delay(waitTime, cts.Token));
+                cts.Cancel();
+            }
+
+            // The event continues those who wait on the thread that ends the analysis. Run the caller on another one.
+            await Task.Yield();
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (completion.IsCompleted) {
+                return true;
+            }
+
+            Volatile.Write(ref _lateAnalysis, completion);
+            return false;
+        }
+
+        public int GetPendingUserFilesCount() {
+            var pending = _dependencyResolver.GetPendingValues().ToHashSet();
+            lock (_syncObj) {
+                return _analysisEntries.Values
+                    .ExcludeDefault()
+                    .Count(e => e.IsUserModule && (e.IsAnalysisPending || pending.Contains(e)));
+            }
+        }
+
         public async Task<IDocumentAnalysis> GetAnalysisAsync(IPythonModule module, int waitTime, CancellationToken cancellationToken) {
             var entry = GetOrCreateAnalysisEntry(module, out _);
 
@@ -78,7 +111,6 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
             using (var timeoutCts = new CancellationTokenSource(waitTime))
             using (var cts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken)) {
-                cts.CancelAfter(waitTime);
                 var timeoutToken = timeoutCts.Token;
                 return await GetAnalysisAsync(entry, timeoutToken, cts.Token);
             }
@@ -232,11 +264,12 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 for (var i = 0; i < 20; i++) {
                     await Task.Delay(20);
                     lock (_syncObj) {
-                        if (_analysisEntries.Values.ExcludeDefault().All(e => !e.NotAnalyzed)) {
-                            break; // Now all modules are analyzed.    
-                        }
+                        // Check sessions first. If modules import each other, all of them are analyzed after the first pass, but the session isn't over.
                         if (_nextSession != null || _currentSession?.IsCompleted == false) {
                             return false; // New sessions were created    
+                        }
+                        if (_analysisEntries.Values.ExcludeDefault().All(e => !e.NotAnalyzed)) {
+                            break; // Now all modules are analyzed.
                         }
                     }
                 }
