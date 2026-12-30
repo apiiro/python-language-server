@@ -223,6 +223,18 @@ namespace Microsoft.Python.Analysis.Dependencies {
                 vertex.SecondPass?.Seal();
             }
 
+            // A walk can stop before it reaches the dependents of a vertex that it has walked. Next walker has to include them.
+            lock (_syncObj) {
+                if (version != _version) {
+                    walker = default;
+                    return false;
+                }
+
+                foreach (var vertex in walkingGraph) {
+                    vertex.DependencyVertex.MarkPending(version);
+                }
+            }
+
             var affectedValues = walkingGraph.Select(v => v.DependencyVertex.Value);
             var startingVertices = walkingGraph.Where(v => !v.HasIncoming);
             walker = new DependencyChainWalker(this, startingVertices, affectedValues, depths, missingKeys, totalNodesCount, version);
@@ -290,7 +302,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             for (var index = 0; index < vertices.Count; index++) {
                 var vertex = vertices[index];
-                if (vertex == null || vertex.IsWalked || !ReachableFromRoot(depths, index)) {
+                if (vertex == null || vertex.IsWalked && !vertex.IsPending || !ReachableFromRoot(depths, index)) {
                     continue;
                 }
 
@@ -697,6 +709,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
         private sealed class DependencyChainNode : IDependencyChainNode<TValue> {
             private readonly WalkingVertex<TKey, TValue> _vertex;
+            private readonly int _version;
             private DependencyChainWalker _walker;
             public TValue Value => _vertex.DependencyVertex.Value;
             public int VertexDepth { get; }
@@ -707,13 +720,14 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             public DependencyChainNode(DependencyChainWalker walker, WalkingVertex<TKey, TValue> vertex, int depth) {
                 _walker = walker;
+                _version = walker.Version;
                 _vertex = vertex;
                 VertexDepth = depth;
             }
 
             public void MarkWalked() {
                 if (_vertex.SecondPass == null) {
-                    _vertex.DependencyVertex.MarkWalked();
+                    _vertex.DependencyVertex.MarkWalked(_version);
                 }
             }
 

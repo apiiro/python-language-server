@@ -629,6 +629,31 @@ namespace Microsoft.Python.Analysis.Tests {
         }
 
         [TestMethod]
+        public async Task ChangeValue_WalkStopsBeforeDependent() {
+            var resolver = new DependencyResolver<string, string>();
+            resolver.ChangeValue("A", "A", false);
+            resolver.ChangeValue("B", "B:A", true, "A");
+
+            var walker = resolver.CreateWalker();
+            for (var i = 0; i < 2; i++) {
+                var walkedNode = await walker.GetNextAsync(default);
+                walkedNode.MarkWalked();
+                walkedNode.MoveNext();
+            }
+
+            // A changes and its walk stops before B, because C is added.
+            resolver.ChangeValue("A", "A", false);
+            walker = resolver.CreateWalker();
+            var node = await walker.GetNextAsync(default);
+            node.Value.Should().Be("A");
+            node.MarkWalked();
+            node.MoveNext();
+
+            resolver.ChangeValue("C", "C", true);
+            resolver.CreateWalker().AffectedValues.Should().BeEquivalentTo("B:A", "C");
+        }
+
+        [TestMethod]
         public async Task ChangeValue_Skip() {
             var resolver = new DependencyResolver<string, string>();
             resolver.ChangeValue("A", "A:B", true, "B");

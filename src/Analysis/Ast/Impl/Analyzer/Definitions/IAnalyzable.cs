@@ -27,9 +27,9 @@ namespace Microsoft.Python.Analysis.Analyzer {
         IDependencyProvider DependencyProvider { get; }
 
         /// <summary>
-        /// Notifies document that analysis is about to begin.
+        /// Notifies document that analysis is about to begin. Returns number of the analysis.
         /// </summary>
-        void NotifyAnalysisBegins();
+        int NotifyAnalysisBegins();
 
         /// <summary>
         /// Performs standard analysis pass. Does not include any restoration from databases.
@@ -41,5 +41,11 @@ namespace Microsoft.Python.Analysis.Analyzer {
         /// </summary>
         /// <param name="analysis">Document analysis</param>
         void NotifyAnalysisComplete(IDocumentAnalysis analysis);
+
+        /// <summary>
+        /// Notifies document that the analysis and the linter have recorded all references that the document makes.
+        /// </summary>
+        /// <param name="analysis">Number that <see cref="NotifyAnalysisBegins"/> returned.</param>
+        void NotifyReferencesComplete(int analysis);
     }
 }

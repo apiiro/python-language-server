@@ -230,7 +230,8 @@ namespace Microsoft.Python.Analysis.Analyzer.Evaluation {
             // Attempt to evaluate with specific arguments but prevent recursion.
             result = UnknownType;
             if (fd != null && !_callEvalStack.Contains(fd)) {
-                using (OpenScope(module, fd.Parent, out _)) {
+                using (OpenScope(module, fd.Parent, out _))
+                using (OpenCode(Module.Equals(module))) {
                     _callEvalStack.Push(fd);
                     try {
                         // TODO: cache results per function + argument set?

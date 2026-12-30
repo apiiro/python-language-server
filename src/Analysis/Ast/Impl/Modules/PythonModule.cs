@@ -52,6 +52,7 @@ namespace Microsoft.Python.Analysis.Modules {
         private readonly object _syncObj = new object();
         private IReadOnlyList<DiagnosticsEntry> _parseErrors = Array.Empty<DiagnosticsEntry>();
         private readonly Dictionary<object, Node> _astMap = new Dictionary<object, Node>();
+        private readonly Dictionary<IndexSpan, ReferenceSet> _references = new Dictionary<IndexSpan, ReferenceSet>();
         private readonly IDiagnosticsService _diagnosticsService;
 
         private string _documentation; // Must be null initially.
@@ -59,6 +60,8 @@ namespace Microsoft.Python.Analysis.Modules {
         private CancellationTokenSource _linkedParseCts; // combined with 'dispose' cts
         private Task _parsingTask;
         private bool _updated;
+        private int _startedAnalysis;
+        private int _completedAnalysis;
 
         protected ILogger Log { get; }
         protected IFileSystem FileSystem { get; }
@@ -232,6 +235,7 @@ namespace Microsoft.Python.Analysis.Modules {
         protected virtual void Dispose(bool disposing) {
             _diagnosticsService?.Remove(Uri);
             _disposeToken.TryMarkDisposed();
+            Volatile.Write(ref _completedAnalysis, int.MaxValue); // Drops all references from this module.
             var analyzer = Services.GetService<IPythonAnalyzer>();
             analyzer.RemoveAnalysis(this);
             _parseCts?.Dispose();
@@ -308,8 +312,9 @@ namespace Microsoft.Python.Analysis.Modules {
                 _linkedParseCts?.Dispose();
                 _linkedParseCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeToken.CancellationToken, _parseCts.Token);
 
+                var content = _buffer.Text;
                 _buffer.Update(changes);
-                _updated = true;
+                _updated |= !_buffer.Text.EqualsOrdinal(content);
 
                 Parse();
             }
@@ -417,16 +422,20 @@ namespace Microsoft.Python.Analysis.Modules {
         #region IAnalyzable
         public virtual IDependencyProvider DependencyProvider => new DependencyProvider(this, Services);
 
-        public void NotifyAnalysisBegins() {
+        public int NotifyAnalysisBegins() {
             lock (_syncObj) {
+                var analysis = Interlocked.Increment(ref _startedAnalysis);
                 if (_updated) {
                     _updated = false;
+                    lock (_references) {
+                        _references.Clear(); // Definitions may have moved.
+                    }
                     // In all variables find those imported, then traverse imported modules
                     // and remove references to this module. If variable refers to a module,
                     // recurse into module but only process global scope.
 
                     if (GlobalScope == null) {
-                        return;
+                        return analysis;
                     }
 
                     // TODO: Figure out where the nulls below are coming from.
@@ -442,6 +451,7 @@ namespace Microsoft.Python.Analysis.Modules {
                         }
                     }
                 }
+                return analysis;
             }
         }
 
@@ -480,7 +490,41 @@ namespace Microsoft.Python.Analysis.Modules {
             NewAnalysis?.Invoke(this, EventArgs.Empty);
         }
 
+        public void NotifyReferencesComplete(int analysis) {
+            int completed;
+            while ((completed = Volatile.Read(ref _completedAnalysis)) < analysis) {
+                Interlocked.CompareExchange(ref _completedAnalysis, analysis, completed);
+            }
+        }
+
         protected virtual void OnAnalysisComplete() { }
+        #endregion
+
+        #region References
+        /// <summary>
+        /// Number of the last analysis that started. References that the module makes are recorded with this number.
+        /// </summary>
+        internal int StartedAnalysis => Volatile.Read(ref _startedAnalysis);
+
+        /// <summary>
+        /// Number of the last analysis that recorded all references. References with a lower number are outdated.
+        /// </summary>
+        internal int CompletedAnalysis => Volatile.Read(ref _completedAnalysis);
+
+        internal ReferenceSet FindReferences(IndexSpan definition) {
+            lock (_references) {
+                return _references.TryGetValue(definition, out var references) ? references : null;
+            }
+        }
+
+        internal ReferenceSet GetOrAddReferences(IndexSpan definition) {
+            lock (_references) {
+                if (!_references.TryGetValue(definition, out var references)) {
+                    _references[definition] = references = new ReferenceSet();
+                }
+                return references;
+            }
+        }
         #endregion
 
         #region IEquatable

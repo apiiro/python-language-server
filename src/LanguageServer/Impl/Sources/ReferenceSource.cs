@@ -158,7 +158,7 @@ namespace Microsoft.Python.LanguageServer.Sources {
                 if (moduleManagement.TryAddModulePath(path.ToAbsolutePath(), fileSize, false, out var fullName)) {
                     var module = moduleManagement.GetOrLoadModule(fullName);
                     if (module is IDocument document) {
-                        analysisTasks.Add(document.GetAnalysisAsync(cancellationToken: cancellationToken));
+                        analysisTasks.Add(document.GetAnalysisAsync(FindReferencesAnalysisTimeout, cancellationToken));
                     }
                 }
             }

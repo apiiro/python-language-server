@@ -13,11 +13,12 @@
 // See the Apache Version 2.0 License for specific language governing
 // permissions and limitations under the License.
 
+using System;
 using Microsoft.Python.Core.Text;
 using Microsoft.Python.Parsing.Ast;
 
 namespace Microsoft.Python.Analysis.Types {
-    public readonly struct Location {
+    public readonly struct Location : IEquatable<Location> {
         public Location(IPythonModule module, IndexSpan indexSpan = default) {
             Module = module;
             IndexSpan = indexSpan;
@@ -37,8 +38,9 @@ namespace Microsoft.Python.Analysis.Types {
 
         public bool IsValid => Module != null && IndexSpan != default;
 
-        public override bool Equals(object obj)
-            => obj is Location other && other.Module == Module && other.IndexSpan == IndexSpan;
+        public override bool Equals(object obj) => obj is Location other && Equals(other);
+
+        public bool Equals(Location other) => other.Module == Module && other.IndexSpan == IndexSpan;
 
         public override int GetHashCode() => (IndexSpan.GetHashCode() * 397) ^ Module?.GetHashCode() ?? 0;
     }

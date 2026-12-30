@@ -15,6 +15,8 @@
 
 using System;
 using System.IO;
+using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using FluentAssertions;
 using Microsoft.Python.Analysis.Analyzer;
@@ -296,6 +298,243 @@ y = x
         }
 
         [TestMethod, Priority(0)]
+        public async Task FilesThatImportEachOther() {
+            const string usersCode = @"
+from orders import Order
+
+class User:
+    def last_order(self) -> Order:
+        return Order()
+";
+            const string ordersCode = @"
+from users import User
+
+class Order:
+    def owner(self) -> User:
+        return User()
+";
+            var usersUri = await TestData.CreateTestSpecificFileAsync("users.py", usersCode);
+            var ordersUri = await TestData.CreateTestSpecificFileAsync("orders.py", ordersCode);
+
+            await GetAnalysisAsync("from orders import Order");
+            var rs = new ReferenceSource(Services);
+
+            var userRefs = await rs.FindAllReferencesAsync(usersUri, new SourceLocation(4, 7), ReferenceSearchOptions.All);
+            userRefs.Where(r => r.uri == ordersUri).Select(r => r.range.start.line).Should().Equal(1, 4, 5);
+
+            var orderRefs = await rs.FindAllReferencesAsync(ordersUri, new SourceLocation(4, 7), ReferenceSearchOptions.All);
+            orderRefs.Where(r => r.uri == usersUri).Select(r => r.range.start.line).Should().Equal(1, 4, 5);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ImportLoopThroughPackage() {
+            const string databaseCode = @"
+class Base:
+    pass
+
+def create_tables():
+    from models import Order, User
+    return [Order, User]
+";
+            const string packageCode = @"
+from models.order import Order
+from models.user import User
+";
+            const string userCode = @"
+from database import Base
+
+class User(Base):
+    pass
+";
+            const string orderCode = @"
+from database import Base
+from models.user import User
+
+class Order(Base):
+    def owner(self) -> User:
+        return User()
+";
+            const string apiCode = @"
+from models import Order, User
+
+def get_user() -> User:
+    return User()
+
+def get_order() -> Order:
+    return Order()
+";
+            var databaseUri = await TestData.CreateTestSpecificFileAsync("database.py", databaseCode);
+            var packageUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("models", "__init__.py"), packageCode);
+            var userUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("models", "user.py"), userCode);
+            var orderUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("models", "order.py"), orderCode);
+            var apiUri = await TestData.CreateTestSpecificFileAsync("api.py", apiCode);
+
+            await GetAnalysisAsync("import api");
+            var rs = new ReferenceSource(Services);
+
+            var userRefs = await rs.FindAllReferencesAsync(userUri, new SourceLocation(4, 7), ReferenceSearchOptions.All);
+            userRefs.Should().OnlyHaveUniqueItems(r => new { r.uri, r.range.start.line, r.range.start.character });
+            userRefs.Where(r => r.uri == databaseUri).Select(r => r.range.start.line).Should().Equal(5, 6);
+            userRefs.Where(r => r.uri == packageUri).Select(r => r.range.start.line).Should().Equal(2);
+            userRefs.Where(r => r.uri == orderUri).Select(r => r.range.start.line).Should().Equal(2, 5, 6);
+            userRefs.Where(r => r.uri == apiUri).Select(r => r.range.start.line).Should().Equal(1, 3, 4);
+
+            // These need user.py to be analyzed after database.py. The ones above need the opposite.
+            var baseRefs = await rs.FindAllReferencesAsync(databaseUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+            baseRefs.Where(r => r.uri == userUri).Select(r => r.range.start.line).Should().Equal(1, 3);
+            baseRefs.Where(r => r.uri == orderUri).Select(r => r.range.start.line).Should().Equal(1, 4);
+
+            var orderRefs = await rs.FindAllReferencesAsync(orderUri, new SourceLocation(5, 7), ReferenceSearchOptions.All);
+            orderRefs.Should().OnlyHaveUniqueItems(r => new { r.uri, r.range.start.line, r.range.start.character });
+            orderRefs.Where(r => r.uri == databaseUri).Select(r => r.range.start.line).Should().Equal(5, 6);
+            orderRefs.Where(r => r.uri == packageUri).Select(r => r.range.start.line).Should().Equal(1);
+            orderRefs.Where(r => r.uri == apiUri).Select(r => r.range.start.line).Should().Equal(1, 6, 7);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task CallToFunctionInAnotherFile() {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            // The return values depend on the arguments, so each call evaluates the function again,
+            // and a default argument value that is not known.
+            const string helpersCode = @"
+from models import User
+
+def create(name):
+    user = User()
+    return name
+
+def load(name):
+    from models import User
+    return name
+
+def convert(name, options=User.missing):
+    return name
+";
+            const string code = @"
+from helpers import convert, create, load
+
+a = create('a')
+b = load('b')
+c = convert('c')
+
+# Positions of the names in helpers.py are inside this file too, so that references to them can be told from no references.
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+            var helpersUri = await TestData.CreateTestSpecificFileAsync("helpers.py", helpersCode);
+
+            await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == helpersUri).Select(r => r.range.start.line).Should().Equal(1, 4, 8, 11);
+            refs.Select(r => r.uri).Distinct().Should().BeEquivalentTo(modelsUri, helpersUri);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ForwardReferenceInIndex() {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            const string code = @"
+from typing import List
+from models import User
+
+def users() -> List['User']:
+    return [User()]
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == analysis.Document.Uri).Select(r => r.range.start.line).Should().Equal(2, 5);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task CallToFunctionInAnotherFileThatCallsBack() {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            const string helpersCode = @"
+from api import find
+
+def run(name):
+    user = find()
+    return name
+";
+            // The call evaluates run() in helpers.py, which is the first to evaluate find().
+            const string apiCode = @"
+from helpers import run
+
+def start():
+    name = run('a')
+    return name
+
+def find():
+    from models import User
+    return User()
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+            await TestData.CreateTestSpecificFileAsync("helpers.py", helpersCode);
+            var apiUri = await TestData.CreateTestSpecificFileAsync("api.py", apiCode);
+
+            await GetAnalysisAsync("import api");
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == apiUri).Select(r => r.range.start.line).Should().Equal(8, 9);
+            refs.Select(r => r.uri).Distinct().Should().BeEquivalentTo(modelsUri, apiUri);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ClosedFileWithLongAnalysis() {
+            const string code = @"
+class User:
+    pass
+";
+            var referencingCode = new StringBuilder("from module import User\n");
+            for (var i = 0; i < 8000; i++) {
+                referencingCode.Append($"v{i} = [str({i}), {{'k': str({i})}}]\n");
+            }
+            referencingCode.Append("user = User()\n");
+            var referencingUri = await TestData.CreateTestSpecificFileAsync("module2.py", referencingCode.ToString());
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == referencingUri).Select(r => r.range.start.line).Should().Equal(0, 8001);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ClosedFileWithManyAsserts() {
+            const string code = @"
+class User:
+    pass
+";
+            // The linter records the names in an assert statement, after the analysis of the file.
+            var names = string.Join(", ", Enumerable.Repeat("str", 100));
+            var referencingCode = new StringBuilder("from module import User\n");
+            for (var i = 0; i < 1000; i++) {
+                referencingCode.Append($"assert ({names})\n");
+            }
+            referencingCode.Append("assert User\n");
+            var referencingUri = await TestData.CreateTestSpecificFileAsync("module2.py", referencingCode.ToString());
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == referencingUri).Select(r => r.range.start.line).Should().Equal(0, 1001);
+        }
+
+        [TestMethod, Priority(0)]
         public async Task UnrelatedFiles() {
             const string code = @"
 from bar import baz
@@ -379,6 +618,45 @@ b = y
             refs.Should().HaveCount(1);
             refs[0].range.Should().Be(6, 0, 6, 1);
             refs[0].uri.Should().Be(uri1);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task RemoveReferenceInImportLoop() {
+            const string usersCode = @"
+from orders import Order
+
+class User:
+    def last_order(self) -> Order:
+        return Order()
+";
+            const string ordersCode = @"
+from users import User
+
+class Order:
+    def owner(self) -> User:
+        return User()
+";
+            var usersUri = await TestData.CreateTestSpecificFileAsync("users.py", usersCode);
+            var ordersUri = await TestData.CreateTestSpecificFileAsync("orders.py", ordersCode);
+
+            await GetAnalysisAsync("from orders import Order");
+            var orders = Services.GetService<IRunningDocumentTable>().OpenDocument(ordersUri, ordersCode);
+            await GetDocumentAnalysisAsync(orders);
+
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(usersUri, new SourceLocation(4, 7), ReferenceSearchOptions.All);
+            refs.Where(r => r.uri == ordersUri).Select(r => r.range.start.line).Should().Equal(1, 4, 5);
+
+            orders.Update(new[] {
+                new DocumentChange {
+                    InsertedText = "None",
+                    ReplacedSpan = new SourceSpan(6, 16, 6, 22)
+                }
+            });
+            await GetDocumentAnalysisAsync(orders);
+
+            refs = await rs.FindAllReferencesAsync(usersUri, new SourceLocation(4, 7), ReferenceSearchOptions.All);
+            refs.Where(r => r.uri == ordersUri).Select(r => r.range.start.line).Should().Equal(1, 4);
         }
 
         [TestMethod, Priority(0)]

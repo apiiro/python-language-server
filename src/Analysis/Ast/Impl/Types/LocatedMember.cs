@@ -16,13 +16,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Microsoft.Python.Analysis.Modules;
 using Microsoft.Python.Core;
 using Microsoft.Python.Core.Diagnostics;
 
 namespace Microsoft.Python.Analysis.Types {
     internal abstract class LocatedMember : ILocatedMember {
-        private HashSet<Location> _references;
+        private ReferenceSet _references;
 
         protected LocatedMember(IPythonModule module) : this(new Location(module)) {
             Check.InvalidOperation(module != null || this is IPythonModule, 
@@ -42,47 +43,62 @@ namespace Microsoft.Python.Analysis.Types {
 
         public virtual IReadOnlyList<LocationInfo> References {
             get {
-                lock (this) {
-                    if (_references == null) {
-                        return new[] { Definition };
-                    }
-
-                    var refs = _references
-                        .Select(x => x.LocationInfo)
-                        .OrderBy(x => x.DocumentUri.AbsolutePath, StringExtensions.PathsStringComparer)
-                        .ThenBy(x => x.Span);
-                    return Enumerable.Repeat(Definition, 1).Concat(refs).ToArray();
-                }
+                var refs = GetAllReferences()
+                    .Select(x => x.LocationInfo)
+                    .OrderBy(x => x.DocumentUri.AbsolutePath, StringExtensions.PathsStringComparer)
+                    .ThenBy(x => x.Span);
+                return Enumerable.Repeat(Definition, 1).Concat(refs).ToArray();
             }
         }
 
         public virtual void AddReference(Location location) {
-            lock (this) {
-                // In order to limit memory consumption we normally don't track references
-                // to builtin types such as int or list. Exception is functions like 'print'
-                // since it user may want to find all references to them.
-                if (this.DeclaringModule == null || 
-                    (this.DeclaringModule?.ModuleType == ModuleType.Builtins && MemberType != PythonMemberType.Function)) {
-                    return;
+            if (location.IndexSpan.Length == 0) {
+                return; // The name is not in the file of the module.
+            }
+            // In order to limit memory consumption we normally don't track references
+            // to builtin types such as int or list. Exception is functions like 'print'
+            // since it user may want to find all references to them.
+            if (this.DeclaringModule == null ||
+                (this.DeclaringModule?.ModuleType == ModuleType.Builtins && MemberType != PythonMemberType.Function)) {
+                return;
+            }
+            var keepReferencesInLibraries =
+                location.Module.Analysis.ExpressionEvaluator.Services.GetService<IAnalysisOptionsProvider>()?.Options.KeepLibraryAst == true;
+            // Don't add references to library code.
+            if ((location.Module?.ModuleType == ModuleType.User || keepReferencesInLibraries) && !location.Equals(Location)) {
+                if (_references == null) {
+                    var references = Location.IsValid && Location.Module is PythonModule module
+                        ? module.GetOrAddReferences(Location.IndexSpan)
+                        : new ReferenceSet();
+                    Interlocked.CompareExchange(ref _references, references, null);
                 }
-                var keepReferencesInLibraries = 
-                    location.Module.Analysis.ExpressionEvaluator.Services.GetService<IAnalysisOptionsProvider>()?.Options.KeepLibraryAst == true;
-                // Don't add references to library code.
-                if ((location.Module?.ModuleType == ModuleType.User || keepReferencesInLibraries) && !location.Equals(Location)) {
-                    _references = _references ?? new HashSet<Location>();
-                    _references.Add(location);
-                }
+                _references.Add(location);
             }
         }
 
-        public virtual void RemoveReferences(IPythonModule module) {
-            lock (this) {
-                if (_references != null) {
-                    foreach (var r in _references.ToArray().Where(r => r.Module == module)) {
-                        _references.Remove(r);
+        public virtual void RemoveReferences(IPythonModule module) => FindReferences()?.Remove(module);
+
+        private ReferenceSet FindReferences() => _references ?? FindReferences(Location);
+
+        private static ReferenceSet FindReferences(Location definition)
+            => definition.IsValid ? (definition.Module as PythonModule)?.FindReferences(definition.IndexSpan) : null;
+
+        /// <summary>
+        /// Returns references to this member and to the names it is imported under. A module that imports the member
+        /// through another module, which was not analyzed yet, only has its references on the name in that other module.
+        /// </summary>
+        private IEnumerable<Location> GetAllReferences() {
+            var locations = new HashSet<Location>();
+            var pending = new Queue<ReferenceSet>();
+            pending.Enqueue(FindReferences());
+            while (pending.Count > 0) {
+                foreach (var location in pending.Dequeue()?.GetLocations() ?? Array.Empty<Location>()) {
+                    if (!location.Equals(Location) && locations.Add(location)) {
+                        pending.Enqueue(FindReferences(location));
                     }
                 }
             }
+            return locations;
         }
 
         public Location Location { get; internal set; }
