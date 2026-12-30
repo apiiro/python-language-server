@@ -452,7 +452,275 @@ def users() -> List['User']:
             var rs = new ReferenceSource(Services);
             var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
 
-            refs.Where(r => r.uri == analysis.Document.Uri).Select(r => r.range.start.line).Should().Equal(2, 5);
+            refs = refs.Where(r => r.uri == analysis.Document.Uri).ToArray();
+            refs.Should().HaveCount(3);
+            refs[0].range.Should().Be(2, 19, 2, 23);
+            refs[1].range.Should().Be(4, 21, 4, 25);
+            refs[2].range.Should().Be(5, 12, 5, 16);
+        }
+
+        [DataTestMethod, Priority(0)]
+        [DataRow("User", 0)]
+        [DataRow("Optional[User]", 9)]
+        [DataRow("List[User]", 5)]
+        [DataRow("Union[User, str]", 6)]
+        [DataRow("User | None", 0)]
+        [DataRow("None | User", 7)]
+        [DataRow("User | str", 0)]
+        [DataRow("list[User]", 5)]
+        [DataRow("dict[str, User]", 10)]
+        [DataRow("tuple[User, ...]", 6)]
+        [DataRow("list[User] | None", 5)]
+        [DataRow("dict[str, list[User]]", 15)]
+        [DataRow("Callable[[User], str]", 10)]
+        [DataRow("Annotated[User, 'text']", 10)]
+        [DataRow("models.User", 7)]
+        [DataRow("models.User | None", 7)]
+        [DataRow("\"User\"", 1)]
+        [DataRow("'User'", 1)]
+        [DataRow("'''User'''", 3)]
+        [DataRow("r'User'", 2)]
+        [DataRow("' User '", 2)]
+        [DataRow("'User | None'", 1)]
+        [DataRow("'User' | None", 1)]
+        [DataRow("'models.User'", 8)]
+        [DataRow("List['User']", 6)]
+        [DataRow("List[\"User\"]", 6)]
+        [DataRow("Dict[str, 'User']", 11)]
+        [DataRow("Callable[['User'], str]", 11)]
+        [DataRow("'List[\"User\"]'", 7)]
+        public async Task Annotation(string annotation, int offset) {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            var code = $@"
+import models
+from typing import Annotated, Callable, Dict, List, Optional, Union
+from models import User
+
+def set(user: {annotation}):
+    pass
+
+def get1() -> {annotation}:
+    pass
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs = refs.Where(r => r.uri == analysis.Document.Uri).ToArray();
+            var column = 14 + offset;
+            refs.Should().HaveCount(3);
+            refs[0].range.Should().Be(3, 19, 3, 23);
+            refs[1].range.Should().Be(5, column, 5, column + 4);
+            refs[2].range.Should().Be(8, column, 8, column + 4);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task AnnotationOnSeveralLines() {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            const string code = @"
+from models import User
+
+def get(user: '''
+    User |
+    None
+''') -> dict[
+        str,
+        'User'
+]:
+    pass
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs = refs.Where(r => r.uri == analysis.Document.Uri).ToArray();
+            refs.Should().HaveCount(3);
+            refs[0].range.Should().Be(1, 19, 1, 23);
+            refs[1].range.Should().Be(4, 4, 4, 8);
+            refs[2].range.Should().Be(8, 9, 8, 13);
+        }
+
+        [DataTestMethod, Priority(0)]
+        [DataRow("Literal['User']")]
+        [DataRow("typing.Literal['User', 'Order']")]
+        [DataRow("Annotated[int, 'User']")]
+        [DataRow("Annotated[int, field('User')]")]
+        [DataRow("field('User')")]
+        [DataRow("'User name'")]
+        [DataRow("'the User'")]
+        [DataRow("b'User'")]
+        [DataRow("'\\x55ser'")]
+        [DataRow("'Us' 'er'")]
+        public async Task AnnotationWithStringThatIsNotType(string annotation) {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            var code = $@"
+import typing
+from typing import Annotated, Literal
+from models import User
+
+def field(name):
+    return name
+
+def set(user: {annotation}) -> {annotation}:
+    pass
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == analysis.Document.Uri).Select(r => r.range.start.line).Should().Equal(3);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task AnnotationWithDependency() {
+            const string code = @"
+from typing import Annotated
+
+def depends(dependency):
+    return dependency
+
+def load():
+    return 1
+
+def get(user: Annotated[int, depends(load)], other: Annotated[int, depends(lambda load: load)]):
+    pass
+";
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(7, 5), ReferenceSearchOptions.All);
+
+            refs.Should().HaveCount(2);
+            refs[0].range.Should().Be(6, 4, 6, 8);
+            refs[1].range.Should().Be(9, 37, 9, 41);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task AnnotationWithNameThatIsAlsoParameterOrMember() {
+            const string code = @"
+class User:
+    pass
+
+def merge(User: User | None, other: User | None) -> User | None:
+    pass
+
+class Account:
+    User: User
+
+    def set(self, user: User | None):
+        pass
+
+class Group:
+    @property
+    def User(self) -> User | None:
+        pass
+
+    def find(self) -> 'User':
+        pass
+";
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Should().HaveCount(8);
+            refs[0].range.Should().Be(1, 6, 1, 10);
+            refs[1].range.Should().Be(4, 16, 4, 20);
+            refs[2].range.Should().Be(4, 36, 4, 40);
+            refs[3].range.Should().Be(4, 52, 4, 56);
+            refs[4].range.Should().Be(8, 10, 8, 14);
+            refs[5].range.Should().Be(10, 24, 10, 28);
+            refs[6].range.Should().Be(15, 22, 15, 26);
+            refs[7].range.Should().Be(18, 23, 18, 27);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task AnnotationWithInnerClass() {
+            const string code = @"
+class User:
+    class Address:
+        pass
+
+    def move(self, address: Address | None) -> 'list[User.Address]':
+        pass
+";
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 11), ReferenceSearchOptions.All);
+
+            refs.Should().HaveCount(3);
+            refs[0].range.Should().Be(2, 10, 2, 17);
+            refs[1].range.Should().Be(5, 28, 5, 35);
+            refs[2].range.Should().Be(5, 58, 5, 65);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task AnnotationBeforeImport() {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            const string code = @"
+def get() -> 'User | None':
+    pass
+
+from models import User
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs = refs.Where(r => r.uri == analysis.Document.Uri).ToArray();
+            refs.Should().HaveCount(2);
+            refs[0].range.Should().Be(1, 14, 1, 18);
+            refs[1].range.Should().Be(4, 19, 4, 23);
+        }
+
+        [DataTestMethod, Priority(0)]
+        [DataRow("models.")]
+        [DataRow("models. | None")]
+        [DataRow("'models.'")]
+        [DataRow("list[")]
+        [DataRow("list['")]
+        [DataRow("'list['")]
+        [DataRow("")]
+        public async Task AnnotationWithError(string annotation) {
+            const string modelsCode = @"
+class User:
+    pass
+";
+            var code = $@"
+import models
+from models import User
+
+def get() -> User | None:
+    pass
+
+def set(user: {annotation}):
+    pass
+";
+            var modelsUri = await TestData.CreateTestSpecificFileAsync("models.py", modelsCode);
+
+            var analysis = await GetAnalysisAsync(code);
+            var rs = new ReferenceSource(Services);
+            var refs = await rs.FindAllReferencesAsync(modelsUri, new SourceLocation(2, 7), ReferenceSearchOptions.All);
+
+            refs.Where(r => r.uri == analysis.Document.Uri).Select(r => r.range.start.line).Should().Equal(2, 4);
         }
 
         [TestMethod, Priority(0)]

@@ -40,6 +40,7 @@ namespace Microsoft.Python.Analysis.Linting.UndefinedVariables {
                         HandleScope(cd);
                         break;
                     case FunctionDefinition fd:
+                        HandleAnnotations(fd);
                         HandleScope(fd);
                         break;
                     case GlobalStatement gs:
@@ -101,6 +102,15 @@ namespace Microsoft.Python.Analysis.Linting.UndefinedVariables {
                         Eval.GetLocation(nex).Span, ErrorCodes.VariableNotDefinedNonLocal, Severity.Warning, DiagnosticSource.Linter));
                 }
             }
+        }
+
+        private void HandleAnnotations(FunctionDefinition node) {
+            // Annotations are not in the scope of the function, so its parameters do not hide names in them.
+            var walker = new AnnotationWalker(Analysis);
+            foreach (var p in node.Parameters) {
+                walker.AddFromType(p.Annotation);
+            }
+            walker.AddFromType(node.ReturnAnnotation);
         }
 
         private void HandleScope(ScopeStatement node) {
