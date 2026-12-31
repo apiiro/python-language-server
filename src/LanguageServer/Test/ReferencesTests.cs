@@ -417,16 +417,19 @@ class Order:
                 await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
                 log.Received(1).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 1.")));
 
-                // The analysis is late already, so the next request doesn't wait long for the file that it loads.
+                // The analysis is late already, so the next requests don't wait long, even for a file that they load.
                 var elapsed = Stopwatch.StartNew();
+                await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
+                log.Received(2).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 1.")));
                 await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(3, 7), ReferenceSearchOptions.All);
+                log.Received(1).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 2.")));
                 elapsed.ElapsedMilliseconds.Should().BeLessThan(timeLimit * 2 / 3);
 
                 resume.Set();
                 await Services.GetService<IPythonAnalyzer>().WaitForCompleteAnalysisAsync();
                 var refs = await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
                 refs.Select(r => (r.uri, r.range.start.line)).Should().Equal((module.Uri, 0), (usersUri, 0), (usersUri, 1));
-                log.Received(1).Log(TraceEventType.Warning, Arg.Any<string>());
+                log.Received(3).Log(TraceEventType.Warning, Arg.Any<string>());
             }
         }
 

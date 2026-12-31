@@ -39,6 +39,7 @@ namespace Microsoft.Python.LanguageServer.Sources {
         private readonly int _timeout;
         private readonly Stopwatch _elapsed = new Stopwatch();
         private bool _isComplete;
+        private bool _documentsAreLate;
 
         public AnalysisWait(IServiceContainer services, int timeout) {
             _services = services;
@@ -73,18 +74,20 @@ namespace Microsoft.Python.LanguageServer.Sources {
         /// </summary>
         public async Task ForDocumentsAsync(IReadOnlyCollection<IDocument> documents, CancellationToken cancellationToken) {
             var timeout = _isComplete ? Remaining : Math.Min(Remaining, LateAnalysisTimeout);
+            var end = _elapsed.ElapsedMilliseconds + timeout - TimerPrecision;
             _elapsed.Start();
             try {
                 await Task.WhenAll(documents.Select(d => d.GetAnalysisAsync(timeout, cancellationToken)));
+                _documentsAreLate = _elapsed.ElapsedMilliseconds >= end;
             } finally {
                 _elapsed.Stop();
             }
         }
 
-        public void LogIfRanOut() {
-            if (Remaining == 0) {
+        public void LogIfIncomplete() {
+            if (Remaining == 0 || !_isComplete || _documentsAreLate) {
                 _services.GetService<ILogger>()?.Log(TraceEventType.Warning,
-                    $"Analysis isn't complete in time. User files that aren't ready: {_analyzer.GetPendingUserFilesCount()}. Answers can miss references until it completes.");
+                    $"Analysis isn't complete in time. User files that aren't ready: {_analyzer.GetPendingUserFilesCount()}. This answer can miss references.");
             }
         }
     }

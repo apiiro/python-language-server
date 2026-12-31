@@ -55,7 +55,7 @@ namespace Microsoft.Python.LanguageServer.Sources {
 
             var wait = new AnalysisWait(_services, _analysisTimeout);
             var references = await FindAllReferencesAsync(uri, location, options, wait, cancellationToken);
-            wait.LogIfRanOut();
+            wait.LogIfIncomplete();
             return references;
         }
 
