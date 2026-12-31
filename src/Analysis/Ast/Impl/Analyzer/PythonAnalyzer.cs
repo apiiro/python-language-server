@@ -50,6 +50,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
         private PythonAnalyzerSession _nextSession;
         private bool _forceGCOnNextSession;
         private Task _lateAnalysis; // Wait for its completion has run out.
+        private int _removalVersion; // Version of the graph after the last removal of a module.
 
         public PythonAnalyzer(IServiceContainer services) {
             _services = services;
@@ -141,12 +142,11 @@ namespace Microsoft.Python.Analysis.Analyzer {
         }
 
         public void RemoveAnalysis(IPythonModule module) {
-            AnalysisModuleKey key;
             lock (_syncObj) {
-                key = new AnalysisModuleKey(module);
+                var key = new AnalysisModuleKey(module);
                 _analysisEntries.Remove(key);
+                _removalVersion = _dependencyResolver.Remove(key);
             }
-            _dependencyResolver.Remove(key);
         }
 
         public void EnqueueDocumentForAnalysis(IPythonModule module, ImmutableArray<IPythonModule> analysisDependencies) {
@@ -242,21 +242,16 @@ namespace Microsoft.Python.Analysis.Analyzer {
         #endregion
 
         internal async Task<bool> RaiseAnalysisCompleteAsync(int moduleCount, double msElapsed) {
-            var notAllAnalyzed = false;
+            PythonAnalyzerEntry[] notAnalyzed;
             lock (_syncObj) {
                 if (_nextSession != null || _currentSession?.IsCompleted == false) {
                     return false; // There are active or pending sessions.    
                 }
 
-                var notAnalyzed = _analysisEntries.Values
-                    .ExcludeDefault()
-                    .Where(e => e.NotAnalyzed)
-                    .ToArray();
-
-                notAllAnalyzed = notAnalyzed.Length > 0;
+                notAnalyzed = GetNotAnalyzedEntries();
             }
 
-            if (notAllAnalyzed) {
+            if (notAnalyzed.Length > 0) {
                 // Attempt to see if within reasonable time new session starts    
                 // This is a workaround since there may still be concurrency issues    
                 // When module analysis session gets canceled and module never re-queued.    
@@ -268,9 +263,15 @@ namespace Microsoft.Python.Analysis.Analyzer {
                         if (_nextSession != null || _currentSession?.IsCompleted == false) {
                             return false; // New sessions were created    
                         }
-                        if (_analysisEntries.Values.ExcludeDefault().All(e => !e.NotAnalyzed)) {
+                        if (GetNotAnalyzedEntries().Length == 0) {
                             break; // Now all modules are analyzed.
                         }
+                    }
+                }
+
+                lock (_syncObj) {
+                    foreach (var entry in notAnalyzed) {
+                        entry.IsSkipped = true; // Some modules are never analyzed. Don't wait for them again.
                     }
                 }
             }
@@ -279,6 +280,9 @@ namespace Microsoft.Python.Analysis.Analyzer {
             AnalysisComplete?.Invoke(this, new AnalysisCompleteEventArgs(moduleCount, msElapsed));
             return true;
         }
+
+        private PythonAnalyzerEntry[] GetNotAnalyzedEntries()
+            => _analysisEntries.Values.ExcludeDefault().Where(e => e.NotAnalyzed && !e.IsSkipped).ToArray();
 
         private void AnalyzeDocument(in AnalysisModuleKey key, in PythonAnalyzerEntry entry, in ImmutableArray<AnalysisModuleKey> dependencies) {
             _analysisCompleteEvent.Reset();
@@ -318,7 +322,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 }
             }
 
-            if (!_dependencyResolver.TryCreateWalker(graphVersion, 2, out var walker)) {
+            if (!TryCreateWalker(graphVersion, out var walker)) {
                 session = null;
                 return false;
             }
@@ -344,6 +348,22 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 _nextSession = session = CreateSession(walker, analyzeUserModuleOutOfOrder ? entry : null);
                 return analyzeUserModuleOutOfOrder;
             }
+        }
+
+        private bool TryCreateWalker(in int requestVersion, out IDependencyChainWalker<AnalysisModuleKey, PythonAnalyzerEntry> walker) {
+            var graphVersion = requestVersion;
+            while (!_dependencyResolver.TryCreateWalker(graphVersion, 2, out walker)) {
+                lock (_syncObj) {
+                    // The graph has changed. A loaded or changed module sends its own request, but nothing follows a removal.
+                    if (_version > requestVersion || _removalVersion <= graphVersion) {
+                        return false;
+                    }
+
+                    graphVersion = _removalVersion;
+                }
+            }
+
+            return true;
         }
 
         private void StartNextSession(Task task) {

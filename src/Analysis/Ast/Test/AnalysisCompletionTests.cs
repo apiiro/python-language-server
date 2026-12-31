@@ -15,6 +15,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +24,8 @@ using Microsoft.Python.Analysis.Analyzer;
 using Microsoft.Python.Analysis.Diagnostics;
 using Microsoft.Python.Analysis.Documents;
 using Microsoft.Python.Analysis.Modules;
+using Microsoft.Python.Core.Services;
+using Microsoft.Python.Parsing;
 using Microsoft.Python.Parsing.Tests;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using NSubstitute;
@@ -33,6 +36,8 @@ namespace Microsoft.Python.Analysis.Tests {
     public class AnalysisCompletionTests : AnalysisTestBase {
         private static readonly TimeSpan MaxPause = TimeSpan.FromSeconds(30);
         private readonly IDiagnosticsService _diagnostics = Substitute.For<IDiagnosticsService>();
+        private readonly IProgressService _progressService = Substitute.For<IProgressService>();
+        private readonly IProgress _progress = Substitute.For<IProgress>();
         private IRunningDocumentTable _rdt;
         private IPythonAnalyzer _analyzer;
 
@@ -98,6 +103,25 @@ namespace Microsoft.Python.Analysis.Tests {
         }
 
         [TestMethod, Priority(0)]
+        public async Task ModuleThatIsNeverAnalyzedDelaysCompletionOnce() {
+            await CreateServicesAsync();
+            var sinceFile = new System.Diagnostics.Stopwatch();
+            OnFileAnalyzed(uri => sinceFile.Restart());
+            _analyzer.InvalidateAnalysis(new SentinelModule("not_analyzed", Services));
+
+            var delays = new List<long>();
+            for (var i = 0; i < 4; i++) {
+                _rdt.OpenDocument(TestData.GetTestSpecificUri($"file{i}.py"), "x = 1\n");
+                await _analyzer.WaitForCompleteAnalysisAsync();
+                delays.Add(sinceFile.ElapsedMilliseconds);
+            }
+
+            // The end of a session waits 400 ms for modules that aren't analyzed.
+            delays.First().Should().BeGreaterThan(350);
+            delays.Skip(1).Min().Should().BeLessThan(350);
+        }
+
+        [TestMethod, Priority(0)]
         public async Task ImportLoopIsNotCompleteAfterFirstPass() {
             await CreateServicesAsync();
             // The end of a session waits up to 400 ms for modules that aren't analyzed.
@@ -134,8 +158,54 @@ namespace Microsoft.Python.Analysis.Tests {
             }
         }
 
+        [TestMethod, Priority(0)]
+        public async Task ModuleThatNoFileImportsDoesNotStopCompletion() {
+            await CreateServicesAsync();
+            var ast = Parser.CreateParser(new StringReader("x = 1\n"), PythonLanguageVersion.V38).ParseFile();
+            void EnqueueUnusedModule(string name) => _analyzer.EnqueueDocumentForAnalysis(new SentinelModule(name, Services), ast, 1);
+
+            OnFileAnalyzed(uri => {
+                Thread.Sleep(300); // Progress begins with a delay.
+                EnqueueUnusedModule("cancels_running_session");
+            });
+            _rdt.OpenDocument(TestData.GetTestSpecificUri("file.py"), "x = 1\n");
+            (await _analyzer.WaitForCompleteAnalysisAsync(5000)).Should().BeTrue();
+            _progressService.Received(1).BeginProgress();
+            _progress.Received(1).Dispose();
+
+            EnqueueUnusedModule("comes_after_completion");
+            (await _analyzer.WaitForCompleteAnalysisAsync(5000)).Should().BeTrue();
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task FileClosedWhileAnotherIsQueued() {
+            await CreateServicesAsync();
+            for (var i = 0; i < 200; i++) {
+                var closed = TestData.GetTestSpecificUri($"closed{i}.py");
+                _rdt.OpenDocument(closed, "x = 1\n");
+                await _analyzer.WaitForCompleteAnalysisAsync();
+
+                using (var parsed = new ManualResetEventSlim()) {
+                    var pause = i % 50 * 20; // Close the file at another moment each time.
+                    var close = Task.Run(() => {
+                        parsed.Wait();
+                        Thread.SpinWait(pause);
+                        _rdt.CloseDocument(closed);
+                    });
+                    var opened = _rdt.OpenDocument(TestData.GetTestSpecificUri($"opened{i}.py"), "x = 1\n");
+                    opened.NewAst += (s, e) => parsed.Set();
+                    await opened.GetAstAsync();
+                    parsed.Set();
+                    await close;
+                }
+                (await _analyzer.WaitForCompleteAnalysisAsync(3000)).Should().BeTrue($"file {i} is analyzed");
+            }
+        }
+
         private async Task CreateServicesAsync() {
             var sm = CreateServiceManager();
+            _progressService.BeginProgress().Returns(_progress);
+            sm.AddService(_progressService, typeof(IProgressService));
             sm.AddService(_diagnostics, typeof(IDiagnosticsService));
             await CreateServicesAsync(TestData.GetTestSpecificRootPath(), PythonVersions.LatestAvailable3X, null, sm);
             _rdt = sm.GetService<IRunningDocumentTable>();

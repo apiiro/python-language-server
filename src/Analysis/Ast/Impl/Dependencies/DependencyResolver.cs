@@ -222,7 +222,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
             }
 
             // Iterate original graph to get starting vertices
-            if (!TryFindMissingDependencies(vertices, walkingGraph, version, out var missingKeys)) {
+            if (!TryFindMissingDependencies(vertices, walkingGraph, depths, version, out var missingKeys)) {
                 walker = default;
                 return false;
             }
@@ -317,11 +317,6 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
                 var node = new WalkingVertex<TKey, TValue>(vertices[index]);
                 nodesByVertexIndex[index] = node;
-            }
-
-            if (nodesByVertexIndex.Count == 0) {
-                analysisGraph = default;
-                return false;
             }
 
             var queue = new Queue<WalkingVertex<TKey, TValue>>(nodesByVertexIndex.Values);
@@ -558,7 +553,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
             }
         }
 
-        private bool TryFindMissingDependencies(in ImmutableArray<DependencyVertex<TKey, TValue>> vertices, in ImmutableArray<WalkingVertex<TKey, TValue>> walkingGraph, int version, out ImmutableArray<TKey> missingKeys) {
+        private bool TryFindMissingDependencies(in ImmutableArray<DependencyVertex<TKey, TValue>> vertices, in ImmutableArray<WalkingVertex<TKey, TValue>> walkingGraph, in ImmutableArray<int> depths, int version, out ImmutableArray<TKey> missingKeys) {
             var haveMissingDependencies = new bool[vertices.Count];
             var queue = new Queue<DependencyVertex<TKey, TValue>>();
             var missingIndicesHashSet = new HashSet<int>();
@@ -610,7 +605,8 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             lock (_syncObj) {
                 foreach (var (key, index) in _keys) {
-                    if (missingIndicesHashSet.Contains(index)/* && depths[index] <= walkerDepthLimit*/) {
+                    // If there is nothing to walk, only vertices that are reachable from the root matter.
+                    if (missingIndicesHashSet.Contains(index) && (walkingGraph.Count > 0 || depths[index] != -1)/* && depths[index] <= walkerDepthLimit*/) {
                         missingKeys = missingKeys.Add(key);
                     }
                 }
@@ -666,6 +662,10 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
                         foreach (var vertex in _startingVertices) {
                             _ppc.Produce(new DependencyChainNode(this, vertex, _depths[vertex.DependencyVertex.Index]));
+                        }
+
+                        if (_remaining == 0) {
+                            _ppc.Produce(null);
                         }
                     }
 

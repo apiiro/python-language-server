@@ -34,6 +34,10 @@ namespace Microsoft.Python.Analysis.Dependencies {
         ImmutableArray<TValue> GetPendingValues();
 
         IDependencyChainWalker<TKey, TValue> CreateWalker();
+
+        /// <summary>
+        /// Creates a walker unless the graph has changed since the version. If there is nothing to walk, the walker is empty.
+        /// </summary>
         bool TryCreateWalker(in int version, in int walkerDepthLimit, out IDependencyChainWalker<TKey, TValue> walker);
     }
 }

@@ -91,6 +91,11 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
         public bool NotAnalyzed => PreviousAnalysis is EmptyAnalysis && Module.ModuleType != ModuleType.Specialized && Module.ModuleType != ModuleType.Builtins;
 
+        /// <summary>
+        /// True if the end of a session has waited for this module in vain, for example because no user file imports it.
+        /// </summary>
+        public bool IsSkipped { get; set; }
+
         public PythonAnalyzerEntry(EmptyAnalysis emptyAnalysis) {
             _previousAnalysis = emptyAnalysis;
             _module = emptyAnalysis.Document;

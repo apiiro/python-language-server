@@ -654,6 +654,25 @@ namespace Microsoft.Python.Analysis.Tests {
         }
 
         [TestMethod]
+        public async Task TryCreateWalker_NothingToWalk() {
+            var resolver = new DependencyResolver<string, string>();
+            resolver.ChangeValue("A", "A", true);
+            var walker = resolver.CreateWalker();
+            var node = await walker.GetNextAsync(default);
+            node.MarkWalked();
+            node.MoveNext();
+
+            // Root doesn't reach B, so neither B nor the missing C is needed.
+            var version = resolver.ChangeValue("B", "B:C", false, "C");
+            resolver.TryCreateWalker(version, 2, out walker).Should().BeTrue();
+            walker.Remaining.Should().Be(0);
+            walker.MissingKeys.Should().BeEmpty();
+            var next = walker.GetNextAsync(default);
+            next.IsCompleted.Should().BeTrue();
+            next.Result.Should().BeNull();
+        }
+
+        [TestMethod]
         public async Task GetPendingValues_Loop() {
             var resolver = new DependencyResolver<string, string>();
             resolver.ChangeValue("A", "A:B", true, "B");
