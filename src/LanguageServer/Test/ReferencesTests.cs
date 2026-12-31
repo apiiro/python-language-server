@@ -441,10 +441,14 @@ class Order:
                 await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
                 log.Received(1).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 1.")));
 
-                // The analysis is late already, so the next requests don't wait long, even for a file that they load.
+                // The analysis started in the middle of the first request, so the next one waits for it with its full time.
                 var elapsed = Stopwatch.StartNew();
                 await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
                 log.Received(2).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 1.")));
+                elapsed.ElapsedMilliseconds.Should().BeGreaterThan(timeLimit - 100);
+
+                // Now the analysis is late, so the next request doesn't wait long, even for a file that it loads.
+                elapsed.Restart();
                 await rs.FindAllReferencesAsync(module.Uri, new SourceLocation(3, 7), ReferenceSearchOptions.All);
                 log.Received(1).Log(TraceEventType.Warning, Arg.Is<string>(m => m.Contains("User files that aren't ready: 2.")));
                 elapsed.ElapsedMilliseconds.Should().BeLessThan(timeLimit * 2 / 3);
@@ -455,6 +459,20 @@ class Order:
                 refs.Select(r => (r.uri, r.range.start.line)).Should().Equal((module.Uri, 0), (usersUri, 0), (usersUri, 1));
                 log.Received(3).Log(TraceEventType.Warning, Arg.Any<string>());
             }
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ReferenceInChangeThatIsNotParsedYet() {
+            await CreateServicesAsync(TestData.GetTestSpecificRootPath(), PythonVersions.LatestAvailable3X);
+            var rdt = Services.GetService<IRunningDocumentTable>();
+            var module = rdt.OpenDocument(TestData.GetDefaultModuleUri(), "class User:\n    pass\n");
+            var users = rdt.OpenDocument(TestData.GetTestSpecificUri("users.py"), "user = 1\n");
+            await Services.GetService<IPythonAnalyzer>().WaitForCompleteAnalysisAsync();
+
+            users.NewAst += (s, e) => Thread.Sleep(500); // The parse ends later.
+            users.Update(new[] { DocumentChange.ReplaceAll("from module import User\nuser = User()\n") });
+            var refs = await new ReferenceSource(Services).FindAllReferencesAsync(module.Uri, new SourceLocation(1, 7), ReferenceSearchOptions.All);
+            refs.Select(r => (r.uri, r.range.start.line)).Should().Equal((module.Uri, 0), (users.Uri, 0), (users.Uri, 1));
         }
 
         [TestMethod, Priority(0)]

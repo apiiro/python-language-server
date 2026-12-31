@@ -78,9 +78,10 @@ namespace Microsoft.Python.Analysis.Modules.Resolution {
             }
 
             if (moduleImport.ModulePath != null) {
-                var module = GetRdt().GetDocument(new Uri(moduleImport.ModulePath));
+                // Lock it first: until then the document can be closed and disposed at any moment.
+                var uri = new Uri(moduleImport.ModulePath);
+                var module = GetRdt().LockDocument(uri) > 0 ? GetRdt().GetDocument(uri) : null;
                 if (module != null) {
-                    GetRdt().LockDocument(module.Uri);
                     return module;
                 }
             }

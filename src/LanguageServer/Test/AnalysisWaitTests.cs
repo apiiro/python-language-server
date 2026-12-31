@@ -20,6 +20,7 @@ using System.Threading.Tasks;
 using Microsoft.Python.Analysis;
 using Microsoft.Python.Analysis.Analyzer;
 using Microsoft.Python.Analysis.Documents;
+using Microsoft.Python.Core;
 using Microsoft.Python.Core.Logging;
 using Microsoft.Python.Core.Services;
 using Microsoft.Python.LanguageServer.Sources;
@@ -41,7 +42,7 @@ namespace Microsoft.Python.LanguageServer.Tests {
         [DataTestMethod, Priority(0)]
         public async Task WarningAboutIncompleteAnalysis(int fileDelay, bool isComplete, int? closedFileDelay, bool isCompleteLater, int warnings) {
             var analyzer = Substitute.For<IPythonAnalyzer>();
-            analyzer.WaitForCompleteAnalysisAsync(Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(isComplete, isCompleteLater);
+            analyzer.WaitForCompleteAnalysisAsync(Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns(isComplete, isCompleteLater);
             var rdt = Substitute.For<IRunningDocumentTable>();
             var uri = new Uri("file:///file.py");
             var file = CreateDocument(fileDelay);
@@ -63,6 +64,9 @@ namespace Microsoft.Python.LanguageServer.Tests {
             }
 
             log.Received(warnings).Log(TraceEventType.Warning, Arg.Any<string>());
+            // Only the first wait has the whole time.
+            analyzer.Received(1).WaitForCompleteAnalysisAsync(Arg.Is<int>(t => t > TimeLimit / 2), true, Arg.Any<CancellationToken>()).DoNotWait();
+            analyzer.Received(closedFileDelay == null ? 0 : 1).WaitForCompleteAnalysisAsync(Arg.Any<int>(), false, Arg.Any<CancellationToken>()).DoNotWait();
         }
 
         private static IDocument CreateDocument(int delay) {

@@ -58,11 +58,11 @@ namespace Microsoft.Python.LanguageServer.Sources {
         /// Waits until the analysis of all files is complete and returns the analysis of one of them.
         /// </summary>
         public async Task<IDocumentAnalysis> GetCompleteAnalysisAsync(Uri uri, CancellationToken cancellationToken) {
+            var isFullWait = _elapsed.ElapsedTicks == 0;
             _elapsed.Start();
             try {
-                await Document.GetAnalysisAsync(uri, _services, Remaining, cancellationToken);
                 // Files that import each other are analyzed twice. After the first time they can miss names that they get from each other.
-                _isComplete = await _analyzer.WaitForCompleteAnalysisAsync(Remaining, cancellationToken);
+                _isComplete = await _analyzer.WaitForCompleteAnalysisAsync(Remaining, isFullWait, cancellationToken);
                 return await Document.GetAnalysisAsync(uri, _services, Remaining, cancellationToken);
             } finally {
                 _elapsed.Stop();

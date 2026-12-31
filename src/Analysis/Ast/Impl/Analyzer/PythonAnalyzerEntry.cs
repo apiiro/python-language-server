@@ -96,6 +96,16 @@ namespace Microsoft.Python.Analysis.Analyzer {
         /// </summary>
         public bool IsSkipped { get; set; }
 
+        /// <summary>
+        /// Buffer version of the last requested analysis. The analyzer changes it together with its own version.
+        /// </summary>
+        public int RequestedVersion { get; set; } = -1;
+
+        /// <summary>
+        /// True if the content is being parsed. The parse ends with a request for its analysis.
+        /// </summary>
+        public bool IsParsing => Module is PythonModule module && RequestedVersion < module.Version && module.IsParsing;
+
         public PythonAnalyzerEntry(EmptyAnalysis emptyAnalysis) {
             _previousAnalysis = emptyAnalysis;
             _module = emptyAnalysis.Document;

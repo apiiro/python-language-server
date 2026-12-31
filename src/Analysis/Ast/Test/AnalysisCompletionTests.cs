@@ -69,8 +69,11 @@ namespace Microsoft.Python.Analysis.Tests {
                 var second = _rdt.OpenDocument(TestData.GetTestSpecificUri("second.py"), "x = 1\n");
                 await second.GetAnalysisAsync(0);
 
-                (await _analyzer.WaitForCompleteAnalysisAsync(100)).Should().BeFalse();
-                var next = _analyzer.WaitForCompleteAnalysisAsync(AnalysisTimeoutInMS);
+                (await _analyzer.WaitForCompleteAnalysisAsync(0, false)).Should().BeFalse();
+                var next = _analyzer.WaitForCompleteAnalysisAsync(100);
+                next.IsCompleted.Should().BeFalse("no full wait has run out yet");
+                (await next).Should().BeFalse();
+                next = _analyzer.WaitForCompleteAnalysisAsync(AnalysisTimeoutInMS);
                 next.IsCompleted.Should().BeTrue("one wait has run out already");
                 next.Result.Should().BeFalse();
                 _analyzer.GetPendingUserFilesCount().Should().Be(2);
@@ -295,18 +298,17 @@ namespace Microsoft.Python.Analysis.Tests {
                     (isFirst ? firstPaused : secondPaused).TrySetResult(true);
                     (isFirst ? resumeFirst : resumeSecond).Wait(MaxPause);
                 });
-                _log.When(l => l.Log(System.Diagnostics.TraceEventType.Verbose, Arg.Is<string>(m => m.StartsWith("Analysis of second ") && m.Contains(" queued."))))
-                    .Do(_ => {
-                        requestPaused.TrySetResult(true);
-                        resumeRequest.Wait(MaxPause);
-                    });
+                OnAnalysisRequested("second", () => {
+                    requestPaused.TrySetResult(true);
+                    resumeRequest.Wait(MaxPause);
+                });
 
                 _rdt.OpenDocument(TestData.GetTestSpecificUri("first.py"), "x = 1\n");
                 await firstPaused.Task;
                 _rdt.OpenDocument(TestData.GetTestSpecificUri("second.py"), "x = 1\n");
                 await requestPaused.Task;
                 resumeFirst.Set();
-                await _analyzer.WaitForCompleteAnalysisAsync();
+                (await _analyzer.WaitForCompleteAnalysisAsync(1000, false)).Should().BeFalse("the second file is being requested");
 
                 resumeRequest.Set();
                 await secondPaused.Task;
@@ -403,6 +405,143 @@ namespace Microsoft.Python.Analysis.Tests {
             }
         }
 
+        [DataRow(false)]
+        [DataRow(true)]
+        [DataTestMethod, Priority(0)]
+        public async Task FileIsPendingUntilItIsParsed(bool isAnalyzedBefore) {
+            await CreateServicesAsync();
+            var uri = TestData.GetTestSpecificUri("file.py");
+            if (isAnalyzedBefore) {
+                _rdt.OpenDocument(uri, "x = 1\n");
+                await _analyzer.WaitForCompleteAnalysisAsync();
+            }
+
+            using (var resume = new ManualResetEventSlim()) {
+                // The parser sends its errors right before the file is parsed.
+                _diagnostics
+                    .When(d => d.Replace(uri, Arg.Any<IEnumerable<DiagnosticsEntry>>(), DiagnosticSource.Parser))
+                    .Do(_ => resume.Wait(MaxPause));
+                if (isAnalyzedBefore) {
+                    _rdt.GetDocument(uri).Update(new[] { DocumentChange.ReplaceAll("x = 2\n") });
+                } else {
+                    _rdt.OpenDocument(uri, "x = 2\n");
+                }
+                (await _analyzer.WaitForCompleteAnalysisAsync(100, false)).Should().BeFalse("the file isn't parsed yet");
+                _analyzer.GetPendingUserFilesCount().Should().Be(1);
+
+                var other = TestData.GetTestSpecificUri("other.py");
+                await _rdt.OpenDocument(other, "x = 1\n").GetAnalysisAsync(Timeout.Infinite);
+                (await _analyzer.WaitForCompleteAnalysisAsync(1000, false)).Should().BeFalse("only the other file is analyzed");
+                _rdt.CloseDocument(other);
+                (await _analyzer.WaitForCompleteAnalysisAsync(100, false)).Should().BeFalse("only the other file is closed");
+
+                resume.Set();
+                (await _analyzer.WaitForCompleteAnalysisAsync(3000)).Should().BeTrue();
+                _analyzer.GetPendingUserFilesCount().Should().Be(0);
+                GetX(uri).Should().Be(2);
+            }
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task FileChangedAgainBeforeItIsAnalyzed() {
+            await CreateServicesAsync();
+            var file = _rdt.OpenDocument(TestData.GetTestSpecificUri("file.py"), "x = 1\n");
+            await _analyzer.WaitForCompleteAnalysisAsync();
+
+            using (var resumeFirst = new ManualResetEventSlim())
+            using (var resumeSecond = new ManualResetEventSlim()) {
+                var firstPaused = new TaskCompletionSource<bool>();
+                var secondPaused = new TaskCompletionSource<bool>();
+                OnAnalysisRequested("file", () => {
+                    if (firstPaused.TrySetResult(true)) {
+                        resumeFirst.Wait(MaxPause);
+                    } else {
+                        secondPaused.TrySetResult(true);
+                        resumeSecond.Wait(MaxPause);
+                    }
+                });
+                file.Update(new[] { DocumentChange.ReplaceAll("x = 2\n") });
+                await firstPaused.Task;
+                file.Update(new[] { DocumentChange.ReplaceAll("x = 3\n") });
+                await secondPaused.Task;
+
+                resumeFirst.Set();
+                (await _analyzer.WaitForCompleteAnalysisAsync(1000, false)).Should().BeFalse("only the first change is analyzed");
+                resumeSecond.Set();
+                (await _analyzer.WaitForCompleteAnalysisAsync(3000)).Should().BeTrue();
+                GetX(file.Uri).Should().Be(3);
+            }
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task OlderAnalysisEndsWhenChangeIsParsed() {
+            await CreateServicesAsync();
+            var file = _rdt.OpenDocument(TestData.GetTestSpecificUri("file.py"), "x = 1\n");
+            var analysis = await file.GetAnalysisAsync(Timeout.Infinite);
+            await _analyzer.WaitForCompleteAnalysisAsync();
+
+            file.NewAst += (s, e) => ((IAnalyzable)file).NotifyAnalysisComplete(analysis);
+            file.Update(new[] { DocumentChange.ReplaceAll("x = 2\n") });
+            (await _analyzer.WaitForCompleteAnalysisAsync(3000)).Should().BeTrue();
+            GetX(file.Uri).Should().Be(2);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task FailedParseDoesNotStopCompletion() {
+            await CreateServicesAsync();
+            var file = _rdt.OpenDocument(TestData.GetTestSpecificUri("file.py"), "x = 1\n");
+            await _analyzer.WaitForCompleteAnalysisAsync();
+
+            file.NewAst += (s, e) => throw new InvalidOperationException();
+            file.Update(new[] { DocumentChange.ReplaceAll("x = 2\n") });
+            _rdt.OpenDocument(TestData.GetTestSpecificUri("other.py"), "x = 1\n");
+            (await _analyzer.WaitForCompleteAnalysisAsync(3000)).Should().BeTrue();
+        }
+
+        [DataRow(false)]
+        [DataRow(true)]
+        [DataTestMethod, Priority(0)]
+        public async Task DocumentTableAnswersWhileFileIsClosed(bool reloadAll) {
+            await CreateServicesAsync();
+            var uri = TestData.GetTestSpecificUri("file.py");
+            var isAnswered = false;
+            // A thread inside of the diagnostics service calls the table, and this thread waits for that service.
+            _diagnostics
+                .When(d => d.Remove(uri))
+                .Do(_ => isAnswered = Task.Run(() => _rdt.GetDocument(uri)).Wait(3000));
+
+            if (reloadAll) {
+                _rdt.AddModule(new ModuleCreationOptions { ModuleName = "file", Uri = uri, Content = "x = 1\n", ModuleType = ModuleType.User });
+                _rdt.ReloadAll();
+            } else {
+                _rdt.OpenDocument(uri, "x = 1\n");
+                _rdt.CloseDocument(uri);
+            }
+            _diagnostics.Received(1).Remove(uri);
+            isAnswered.Should().BeTrue();
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task FileClosedWhileItIsImported() {
+            await CreateServicesAsync();
+            var uri = TestData.GetTestSpecificUri("file.py");
+            _rdt.OpenDocument(uri, "x = 1\n");
+
+            var table = Substitute.For<IRunningDocumentTable>();
+            table.LockDocument(uri).Returns(_ => _rdt.LockDocument(uri));
+            table.GetDocument(uri).Returns(_ => {
+                var document = _rdt.GetDocument(uri);
+                _rdt.CloseDocument(uri);
+                return document;
+            });
+            Services.RemoveService(_rdt);
+            Services.AddService(table, typeof(IRunningDocumentTable));
+
+            var module = Services.GetService<IPythonInterpreter>().ModuleResolution.GetOrLoadModule("file");
+            module.Should().NotBeNull();
+            _rdt.GetDocument(uri).Should().BeSameAs(module, "a document that is removed is never analyzed again");
+        }
+
         [TestMethod, Priority(0)]
         public async Task FileInvalidatedAfterItIsAnalyzed() {
             await CreateServicesAsync();
@@ -433,6 +572,14 @@ namespace Microsoft.Python.Analysis.Tests {
             _rdt = sm.GetService<IRunningDocumentTable>();
             _analyzer = sm.GetService<IPythonAnalyzer>();
         }
+
+        private object GetX(Uri uri)
+            => (_rdt.GetDocument(uri).GetAnyAnalysis().GlobalScope.Variables["x"].Value as IPythonConstant)?.Value;
+
+        private void OnAnalysisRequested(string name, Action action)
+            => _log
+                .When(l => l.Log(System.Diagnostics.TraceEventType.Verbose, Arg.Is<string>(m => m.StartsWith($"Analysis of {name} ") && m.Contains(" queued."))))
+                .Do(_ => action());
 
         // The analyzer sends diagnostics right before it reports that the file is analyzed.
         private void OnFileAnalyzed(Action<Uri> action)

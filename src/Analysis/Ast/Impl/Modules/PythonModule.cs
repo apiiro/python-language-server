@@ -275,6 +275,8 @@ namespace Microsoft.Python.Analysis.Modules {
         #endregion
 
         #region Parsing
+        internal bool IsParsing => Volatile.Read(ref _parsingTask)?.IsCompleted == false;
+
         /// <summary>
         /// Returns document parse tree.
         /// </summary>
@@ -351,12 +353,9 @@ namespace Microsoft.Python.Analysis.Modules {
         }
 
         protected virtual void Analyze(PythonAst ast, int version) {
-            if (ModuleState < ModuleState.Analyzing) {
-                ModuleState = ModuleState.Analyzing;
-
-                var analyzer = Services.GetService<IPythonAnalyzer>();
-                analyzer.EnqueueDocumentForAnalysis(this, ast, version);
-            }
+            ModuleState = ModuleState.Analyzing;
+            var analyzer = Services.GetService<IPythonAnalyzer>();
+            analyzer.EnqueueDocumentForAnalysis(this, ast, version);
         }
 
         private void Parse(CancellationToken cancellationToken) {
@@ -406,7 +405,9 @@ namespace Microsoft.Python.Analysis.Modules {
             Analyze(ast, version);
 
             lock (_syncObj) {
-                _parsingTask = null;
+                if (!cancellationToken.IsCancellationRequested) {
+                    _parsingTask = null; // Otherwise it can be the parse of a newer content.
+                }
             }
         }
 

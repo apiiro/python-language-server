@@ -72,7 +72,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
         public Task WaitForCompleteAnalysisAsync(CancellationToken cancellationToken = default)
             => _analysisCompleteEvent.WaitAsync(cancellationToken);
 
-        public async Task<bool> WaitForCompleteAnalysisAsync(int waitTime, CancellationToken cancellationToken) {
+        public async Task<bool> WaitForCompleteAnalysisAsync(int waitTime, bool isFullWait, CancellationToken cancellationToken) {
             var completion = _analysisCompleteEvent.WaitAsync();
             if (completion.IsCompleted || completion == Volatile.Read(ref _lateAnalysis)) {
                 return completion.IsCompleted;
@@ -88,7 +88,10 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 return true;
             }
 
-            Volatile.Write(ref _lateAnalysis, completion);
+            if (isFullWait) {
+                Volatile.Write(ref _lateAnalysis, completion);
+            }
+
             return false;
         }
 
@@ -139,6 +142,10 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 if (entry.BufferVersion < ((IDocument)module).Version) {
                     entry.Invalidate(_version + 1);
                 }
+
+                if (entry.IsParsing) {
+                    _analysisCompleteEvent.Reset();
+                }
             }
         }
 
@@ -148,7 +155,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 _analysisEntries.Remove(key);
                 _removalVersion = _dependencyResolver.Remove(key);
                 // A file that is closed before it is parsed gets no session that reports the end.
-                if (IsIdle() && GetNotAnalyzedEntries().Length == 0) {
+                if (IsIdle() && GetPendingEntries().Length == 0) {
                     _analysisCompleteEvent.Set();
                 }
             }
@@ -194,7 +201,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
             var invalidate = entry.Invalidate(module, ast, bufferVersion, version, out var dependencies);
             if (invalidate) {
-                AnalyzeDocument(key, entry, dependencies);
+                AnalyzeDocument(key, entry, dependencies, bufferVersion);
             }
         }
 
@@ -247,44 +254,32 @@ namespace Microsoft.Python.Analysis.Analyzer {
         #endregion
 
         internal async Task<bool> RaiseAnalysisCompleteAsync(int moduleCount, double msElapsed) {
-            PythonAnalyzerEntry[] notAnalyzed;
-            lock (_syncObj) {
-                if (!IsIdle()) {
-                    return false; // There are active or pending sessions.    
-                }
+            // Attempt to see if within reasonable time new session starts
+            // This is a workaround since there may still be concurrency issues
+            // When module analysis session gets canceled and module never re-queued.
+            // We don't want to prevent event from firing when this [rarely] happens.
+            var attempts = 20;
+            while (true) {
+                lock (_syncObj) {
+                    // Check sessions first. If modules import each other, all of them are analyzed after the first pass, but the session isn't over.
+                    if (!IsIdle()) {
+                        return false; // There are active or pending sessions.
+                    }
 
-                notAnalyzed = GetNotAnalyzedEntries();
-            }
+                    var pending = GetPendingEntries();
+                    if (pending.Any(e => e.IsParsing)) {
+                        attempts = 20; // A parse can take longer, and then a new session starts.
+                    } else if (pending.Length == 0 || attempts-- == 0) {
+                        foreach (var entry in pending) {
+                            entry.IsSkipped = true; // Some modules are never analyzed. Don't wait for them again.
+                        }
 
-            if (notAnalyzed.Length > 0) {
-                // Attempt to see if within reasonable time new session starts    
-                // This is a workaround since there may still be concurrency issues    
-                // When module analysis session gets canceled and module never re-queued.    
-                // We don't want to prevent event from firing when this [rarely] happens.    
-                for (var i = 0; i < 20; i++) {
-                    await Task.Delay(20);
-                    lock (_syncObj) {
-                        // Check sessions first. If modules import each other, all of them are analyzed after the first pass, but the session isn't over.
-                        if (!IsIdle()) {
-                            return false; // New sessions were created    
-                        }
-                        if (GetNotAnalyzedEntries().Length == 0) {
-                            break; // Now all modules are analyzed.
-                        }
+                        _analysisCompleteEvent.Set();
+                        break;
                     }
                 }
-            }
 
-            lock (_syncObj) {
-                if (!IsIdle()) {
-                    return false;
-                }
-
-                foreach (var entry in notAnalyzed) {
-                    entry.IsSkipped = true; // Some modules are never analyzed. Don't wait for them again.
-                }
-
-                _analysisCompleteEvent.Set();
+                await Task.Delay(20);
             }
 
             AnalysisComplete?.Invoke(this, new AnalysisCompleteEventArgs(moduleCount, msElapsed));
@@ -297,16 +292,17 @@ namespace Microsoft.Python.Analysis.Analyzer {
         private bool IsIdle()
             => _nextSession == null && _currentSession?.IsCompleted != false && (_currentSession?.Version ?? 0) == _version;
 
-        private PythonAnalyzerEntry[] GetNotAnalyzedEntries()
-            => _analysisEntries.Values.ExcludeDefault().Where(e => e.NotAnalyzed && !e.IsSkipped).ToArray();
+        private PythonAnalyzerEntry[] GetPendingEntries()
+            => _analysisEntries.Values.ExcludeDefault().Where(e => e.IsParsing || e.NotAnalyzed && !e.IsSkipped).ToArray();
 
-        private void AnalyzeDocument(in AnalysisModuleKey key, in PythonAnalyzerEntry entry, in ImmutableArray<AnalysisModuleKey> dependencies) {
+        private void AnalyzeDocument(in AnalysisModuleKey key, in PythonAnalyzerEntry entry, in ImmutableArray<AnalysisModuleKey> dependencies, int bufferVersion = -1) {
             ActivityTracker.StartTracking();
             _log?.Log(TraceEventType.Verbose, $"Analysis of {entry.Module.Name} ({entry.Module.ModuleType}) queued. Dependencies: {string.Join(", ", dependencies.Select(d => d.IsTypeshed ? $"{d.Name} (stub)" : d.Name))}");
 
             var graphVersion = _dependencyResolver.ChangeValue(key, entry, entry.IsUserOrBuiltin, dependencies);
 
             lock (_syncObj) {
+                entry.RequestedVersion = Math.Max(entry.RequestedVersion, bufferVersion);
                 if (_version >= graphVersion) {
                     return;
                 }
