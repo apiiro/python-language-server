@@ -15,6 +15,8 @@
 
 using System;
 using System.IO;
+using System.Linq;
+using System.Threading;
 using FluentAssertions;
 using Microsoft.Python.Core.IO;
 using Microsoft.Python.LanguageServer.Sources;
@@ -25,7 +27,8 @@ using NSubstitute.ExceptionExtensions;
 namespace Microsoft.Python.LanguageServer.Tests {
     [TestClass]
     public class FileIdentifierCacheTests {
-        private const string FilePath = "/root/module.py";
+        private static readonly string Root = Path.GetFullPath("/root");
+        private static readonly string FilePath = Path.Combine(Root, "module.py");
         private readonly IFileSystem _fileSystem = Substitute.For<IFileSystem>();
         private readonly DateTime _lastWriteTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
@@ -44,38 +47,83 @@ namespace Microsoft.Python.LanguageServer.Tests {
         [DataRow("x = 1", "", false)]
         public void MatchesWholeIdentifiers(string content, string name, bool expected) {
             AddFile(content);
-            new FileIdentifierCache(_fileSystem).ContainsAll(FilePath, FileIdentifierCache.GetIdentifiers(name)).Should().Be(expected);
+            HasFileWith(new FileIdentifierCache(_fileSystem), name).Should().Be(expected);
         }
 
         [TestMethod, Priority(0)]
         public void ReadsFileOnceUntilItChanges() {
-            var cache = new FileIdentifierCache(_fileSystem);
-            var x = FileIdentifierCache.GetIdentifiers("x");
+            var cache = new FileIdentifierCache(_fileSystem, TimeSpan.Zero);
 
             AddFile("y = 1");
-            cache.ContainsAll(FilePath, x).Should().BeFalse();
-            cache.ContainsAll(FilePath, x).Should().BeFalse();
+            HasFileWith(cache, "x").Should().BeFalse();
+            HasFileWith(cache, "x").Should().BeFalse();
             _fileSystem.Received(1).ReadAllText(FilePath);
 
             AddFile("x = 1", _lastWriteTime.AddSeconds(1));
-            cache.ContainsAll(FilePath, x).Should().BeTrue();
+            HasFileWith(cache, "x").Should().BeTrue();
             _fileSystem.Received(2).ReadAllText(FilePath);
         }
 
         [TestMethod, Priority(0)]
-        public void UnreadableFileIsNotRetriedOnEverySearch() {
-            _fileSystem.GetLastWriteTimeUtc(FilePath).Returns(_lastWriteTime);
-            _fileSystem.ReadAllText(FilePath).Throws<IOException>();
-            var cache = new FileIdentifierCache(_fileSystem);
-            var x = FileIdentifierCache.GetIdentifiers("x");
+        public void LooksForChangesOnceUntilReset() {
+            var cache = new FileIdentifierCache(_fileSystem, TimeSpan.FromHours(1));
 
-            cache.ContainsAll(FilePath, x).Should().BeFalse();
-            _fileSystem.ClearReceivedCalls();
-            cache.ContainsAll(FilePath, x).Should().BeFalse();
+            AddFile("y = 1");
+            HasFileWith(cache, "x").Should().BeFalse();
+
+            AddFile("x = 1", _lastWriteTime.AddSeconds(1));
+            HasFileWith(cache, "x").Should().BeFalse();
+            cache.Reset();
+            HasFileWith(cache, "x").Should().BeTrue();
+            cache.GetPythonFiles(Path.GetFullPath("/other"), _ => false, CancellationToken.None).Should().BeEmpty();
+        }
+
+        [TestMethod, Priority(0)]
+        public void LooksForChangesAgainAfterResetDuringSearch() {
+            var cache = new FileIdentifierCache(_fileSystem, TimeSpan.FromHours(1));
+            AddFile("y = 1");
+            _fileSystem.GetLastWriteTimeUtc(FilePath).Returns(_lastWriteTime, _lastWriteTime.AddSeconds(1));
+            _fileSystem.ReadAllText(FilePath).Returns(_ => {
+                cache.Reset();
+                return "y = 1";
+            }, _ => "x = 1");
+
+            HasFileWith(cache, "x").Should().BeFalse();
+            HasFileWith(cache, "x").Should().BeTrue();
+        }
+
+        [TestMethod, Priority(0)]
+        public void ExcludedFileIsNotRead() {
+            AddFile("x = 1");
+            new FileIdentifierCache(_fileSystem).GetPythonFiles(Root, f => f == FilePath, CancellationToken.None).Should().BeEmpty();
             _fileSystem.DidNotReceive().ReadAllText(FilePath);
         }
 
+        [TestMethod, Priority(0)]
+        public void CanceledSearchIsNotKept() {
+            var cache = new FileIdentifierCache(_fileSystem, TimeSpan.FromHours(1));
+            AddFile("x = 1");
+            cache.Invoking(c => c.GetPythonFiles(Root, _ => false, new CancellationToken(true))).Should().Throw<OperationCanceledException>();
+            HasFileWith(cache, "x").Should().BeTrue();
+        }
+
+        [TestMethod, Priority(0)]
+        public void UnreadableFileIsNotRetriedOnEverySearch() {
+            AddFile("x = 1");
+            _fileSystem.ReadAllText(FilePath).Throws<IOException>();
+            var cache = new FileIdentifierCache(_fileSystem, TimeSpan.Zero);
+
+            HasFileWith(cache, "x").Should().BeFalse();
+            _fileSystem.ClearReceivedCalls();
+            HasFileWith(cache, "x").Should().BeFalse();
+            _fileSystem.DidNotReceive().ReadAllText(FilePath);
+        }
+
+        private static bool HasFileWith(FileIdentifierCache cache, string name) =>
+            cache.GetPythonFiles(Root, _ => false, CancellationToken.None).Any(f => f.ContainsAll(FileIdentifierCache.GetIdentifiers(name)));
+
         private void AddFile(string content, DateTime? lastWriteTime = null) {
+            _fileSystem.GetFiles(Root, "*.py", SearchOption.AllDirectories).Returns(new[] { FilePath });
             _fileSystem.GetLastWriteTimeUtc(FilePath).Returns(lastWriteTime ?? _lastWriteTime);
             _fileSystem.ReadAllText(FilePath).Returns(content);
         }

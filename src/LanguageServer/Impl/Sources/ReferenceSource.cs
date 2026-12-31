@@ -128,37 +128,24 @@ namespace Microsoft.Python.LanguageServer.Sources {
             var files = new List<(Uri, long)>();
             var identifiers = FileIdentifierCache.GetIdentifiers(name);
 
-            foreach (var filePath in fs.GetFiles(root, "*.py", SearchOption.AllDirectories).Select(Path.GetFullPath)) {
+            foreach (var file in _fileIdentifiers.GetPythonFiles(root, IsExcluded, cancellationToken).Where(f => f.ContainsAll(identifiers))) {
                 try {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    // Exclude files that are inside interpreter paths such as when
-                    // virtual environment is inside the user workspace folder.
-                    var fileDirectory = Path.GetDirectoryName(filePath);
-                    if (interpreterPaths.Any(p => fs.IsPathUnderRoot(p, fileDirectory))) {
-                        continue;
-                    }
-
-                    var uri = new Uri(filePath);
-                    var doc = rdt.GetDocument(uri);
-                    if (doc != null) {
-                        continue;
-                    }
-
-                    long? fileSize = null;
-                    if (_maxCandidateFileSize > 0) {
-                        fileSize = fs.FileSize(filePath);
-                        if (fileSize > _maxCandidateFileSize) {
-                            continue;
-                        }
-                    }
-
-                    if (_fileIdentifiers.ContainsAll(filePath, identifiers)) {
-                        files.Add((uri, fileSize ?? fs.FileSize(filePath)));
+                    var uri = new Uri(file.Path);
+                    if (rdt.GetDocument(uri) == null) {
+                        files.Add((uri, fs.FileSize(file.Path)));
                     }
                 } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
 
             return files;
+
+            bool IsExcluded(string filePath) {
+                // Exclude files that are inside interpreter paths such as when
+                // virtual environment is inside the user workspace folder.
+                var fileDirectory = Path.GetDirectoryName(filePath);
+                return interpreterPaths.Any(p => fs.IsPathUnderRoot(p, fileDirectory)) ||
+                       (_maxCandidateFileSize > 0 && fs.FileSize(filePath) > _maxCandidateFileSize);
+            }
         }
 
         private async Task<bool> AnalyzeFiles(IModuleManagement moduleManagement, IEnumerable<(Uri path, long fileSize)> files, AnalysisWait wait, CancellationToken cancellationToken) {

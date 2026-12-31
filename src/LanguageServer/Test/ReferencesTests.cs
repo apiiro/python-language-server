@@ -24,6 +24,7 @@ using FluentAssertions;
 using Microsoft.Python.Analysis.Analyzer;
 using Microsoft.Python.Analysis.Diagnostics;
 using Microsoft.Python.Analysis.Documents;
+using Microsoft.Python.Core.IO;
 using Microsoft.Python.Core.Logging;
 using Microsoft.Python.Core.Text;
 using Microsoft.Python.LanguageServer.Sources;
@@ -247,14 +248,37 @@ y = x
             var changedUri = await TestData.CreateTestSpecificFileAsync("module2.py", "z = 1");
 
             var analysis = await GetAnalysisAsync(code);
-            var rs = new ReferenceSource(Services);
+            var fileIdentifiers = new FileIdentifierCache(Services.GetService<IFileSystem>(), TimeSpan.FromHours(1));
+            var rs = new ReferenceSource(Services, fileIdentifiers: fileIdentifiers);
             var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
             refs.Should().NotContain(r => r.uri == changedUri);
 
             File.WriteAllText(changedUri.LocalPath, referencingCode);
             File.SetLastWriteTimeUtc(changedUri.LocalPath, DateTime.UtcNow.AddSeconds(5));
             refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
+            refs.Should().NotContain(r => r.uri == changedUri);
+
+            fileIdentifiers.Reset();
+            refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
             refs.Should().Contain(r => r.uri == changedUri);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ClosedFileDeletedAfterItWasReadIsSkipped() {
+            const string code = @"
+x = 1
+y = x
+";
+            var deletedUri = await TestData.CreateTestSpecificFileAsync("module2.py", "x = 1");
+
+            var analysis = await GetAnalysisAsync(code);
+            var fileIdentifiers = new FileIdentifierCache(Services.GetService<IFileSystem>(), TimeSpan.FromHours(1));
+            var rs = new ReferenceSource(Services, fileIdentifiers: fileIdentifiers);
+            await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 1), ReferenceSearchOptions.All);
+
+            File.Delete(deletedUri.LocalPath);
+            var refs = await rs.FindAllReferencesAsync(analysis.Document.Uri, new SourceLocation(3, 5), ReferenceSearchOptions.All);
+            refs.Select(r => r.uri).Distinct().Should().Equal(analysis.Document.Uri);
         }
 
         [TestMethod, Priority(0)]
