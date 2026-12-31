@@ -36,6 +36,7 @@ namespace Microsoft.Python.Analysis.Analyzer.Evaluation {
         private readonly Stack<Scope> _openScopes = new Stack<Scope>();
         private readonly object _lock = new object();
         private readonly List<DiagnosticsEntry> _diagnostics = new List<DiagnosticsEntry>();
+        private bool _isModuleCode = true;
 
         public ExpressionEval(IServiceContainer services, IPythonModule module, PythonAst ast) {
             Services = services ?? throw new ArgumentNullException(nameof(services));
@@ -85,6 +86,11 @@ namespace Microsoft.Python.Analysis.Analyzer.Evaluation {
                     break;
             }
 
+            if (!_isModuleCode) {
+                // The name is not in the file of this module. Keep the start, declarations are ordered by it.
+                return new Location(Module, new IndexSpan(indexSpan.Start, 0));
+            }
+
             // Sanity check that AST matches. If it is not, indexSpan typically
             // turns into span at line 1 and very large column. This DOES can
             // produce false positives occasionally.
@@ -93,6 +99,20 @@ namespace Microsoft.Python.Analysis.Analyzer.Evaluation {
             Debug.Assert(sourceSpan.Start.Line > 1 || sourceSpan.Start.Column < 1000);
 #endif
             return new Location(Module, indexSpan);
+        }
+
+        /// <summary>
+        /// Tells whether the code that is evaluated next is in the file of this module. It is not when a call evaluates
+        /// the body of a function from another module, or when the code was parsed from a string, such as a default
+        /// argument value or a forward reference. Positions of such code are not in this file, so its references are not recorded.
+        /// </summary>
+        internal IDisposable OpenCode(bool isModuleCode) {
+            if (_isModuleCode == isModuleCode) {
+                return Disposable.Empty;
+            }
+
+            _isModuleCode = isModuleCode;
+            return Disposable.Create(() => _isModuleCode = !isModuleCode);
         }
 
         #region IExpressionEvaluator

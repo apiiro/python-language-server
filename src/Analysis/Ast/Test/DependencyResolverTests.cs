@@ -629,6 +629,70 @@ namespace Microsoft.Python.Analysis.Tests {
         }
 
         [TestMethod]
+        public async Task ChangeValue_WalkStopsBeforeDependent() {
+            var resolver = new DependencyResolver<string, string>();
+            resolver.ChangeValue("A", "A", false);
+            resolver.ChangeValue("B", "B:A", true, "A");
+
+            var walker = resolver.CreateWalker();
+            for (var i = 0; i < 2; i++) {
+                var walkedNode = await walker.GetNextAsync(default);
+                walkedNode.MarkWalked();
+                walkedNode.MoveNext();
+            }
+
+            // A changes and its walk stops before B, because C is added.
+            resolver.ChangeValue("A", "A", false);
+            walker = resolver.CreateWalker();
+            var node = await walker.GetNextAsync(default);
+            node.Value.Should().Be("A");
+            node.MarkWalked();
+            node.MoveNext();
+
+            resolver.ChangeValue("C", "C", true);
+            resolver.CreateWalker().AffectedValues.Should().BeEquivalentTo("B:A", "C");
+        }
+
+        [TestMethod]
+        public async Task TryCreateWalker_NothingToWalk() {
+            var resolver = new DependencyResolver<string, string>();
+            resolver.ChangeValue("A", "A", true);
+            var walker = resolver.CreateWalker();
+            var node = await walker.GetNextAsync(default);
+            node.MarkWalked();
+            node.MoveNext();
+
+            // Root doesn't reach B, so neither B nor the missing C is needed.
+            var version = resolver.ChangeValue("B", "B:C", false, "C");
+            resolver.TryCreateWalker(version, 2, out walker).Should().BeTrue();
+            walker.Remaining.Should().Be(0);
+            walker.MissingKeys.Should().BeEmpty();
+            var next = walker.GetNextAsync(default);
+            next.IsCompleted.Should().BeTrue();
+            next.Result.Should().BeNull();
+        }
+
+        [TestMethod]
+        public async Task GetPendingValues_Loop() {
+            var resolver = new DependencyResolver<string, string>();
+            resolver.ChangeValue("A", "A:B", true, "B");
+            resolver.ChangeValue("B", "B:A", true, "A");
+            resolver.GetPendingValues().Should().BeEquivalentTo("A:B", "B:A");
+
+            // Both values are walked twice and they are pending until the second time.
+            var pending = new List<int>();
+            var walker = resolver.CreateWalker();
+            while (walker.Remaining > 0) {
+                var node = await walker.GetNextAsync(default);
+                node.MarkWalked();
+                node.MoveNext();
+                pending.Add(resolver.GetPendingValues().Count);
+            }
+
+            pending.Should().Equal(2, 2, 1, 0);
+        }
+
+        [TestMethod]
         public async Task ChangeValue_Skip() {
             var resolver = new DependencyResolver<string, string>();
             resolver.ChangeValue("A", "A:B", true, "B");

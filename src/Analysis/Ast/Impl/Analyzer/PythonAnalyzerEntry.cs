@@ -81,7 +81,30 @@ namespace Microsoft.Python.Analysis.Analyzer {
             }
         }
 
+        public bool IsAnalysisPending {
+            get {
+                lock (_syncObj) {
+                    return !_analysisTcs.Task.IsCompleted;
+                }
+            }
+        }
+
         public bool NotAnalyzed => PreviousAnalysis is EmptyAnalysis && Module.ModuleType != ModuleType.Specialized && Module.ModuleType != ModuleType.Builtins;
+
+        /// <summary>
+        /// True if the end of a session has waited for this module in vain, for example because no user file imports it.
+        /// </summary>
+        public bool IsSkipped { get; set; }
+
+        /// <summary>
+        /// Buffer version of the last requested analysis. The analyzer changes it together with its own version.
+        /// </summary>
+        public int RequestedVersion { get; set; } = -1;
+
+        /// <summary>
+        /// True if the content is being parsed. The parse ends with a request for its analysis.
+        /// </summary>
+        public bool IsParsing => Module is PythonModule module && RequestedVersion < module.Version && module.IsParsing;
 
         public PythonAnalyzerEntry(EmptyAnalysis emptyAnalysis) {
             _previousAnalysis = emptyAnalysis;

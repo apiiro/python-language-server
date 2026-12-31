@@ -32,9 +32,15 @@ namespace Microsoft.Python.Analysis.Dependencies {
         public bool IsSealed => _state >= (int)State.Sealed;
         public bool IsWalked => _state == (int)State.Walked;
 
+        /// <summary>
+        /// Returns true if a walker includes the vertex and it hasn't been walked since that walker was created.
+        /// </summary>
+        public bool IsPending => _pendingVersion > 0;
+
         public ImmutableArray<int> Incoming { get; }
 
         private int _state;
+        private int _pendingVersion; // Version of the last walker that includes the vertex or 0 if it was walked since then.
         private HashSet<int> _outgoing;
         private static HashSet<int> _empty = new HashSet<int>();
 
@@ -49,6 +55,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             _outgoing = oldVertex.Outgoing;
             _state = !isNew && oldVertex.IsWalked ? (int)State.ChangedOutgoing : (int)State.New;
+            _pendingVersion = oldVertex._pendingVersion;
         }
 
         public DependencyVertex(TKey key, TValue value, bool isRoot, ImmutableArray<int> incoming, int version, int index) {
@@ -71,9 +78,17 @@ namespace Microsoft.Python.Analysis.Dependencies {
             _outgoing = outgoing;
         }
 
-        public void MarkWalked() {
+        public void MarkPending(int version) => Interlocked.Exchange(ref _pendingVersion, version);
+
+        public void MarkWalked(int version) {
             Debug.Assert(_state >= (int)State.Sealed);
             Interlocked.Exchange(ref _state, (int)State.Walked);
+
+            // The vertex stays pending if a newer walker includes it.
+            var pendingVersion = Volatile.Read(ref _pendingVersion);
+            if (pendingVersion <= version) {
+                Interlocked.CompareExchange(ref _pendingVersion, 0, pendingVersion);
+            }
         }
 
         private enum State {

@@ -19,6 +19,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using Microsoft.Python.Analysis.Analyzer;
+using Microsoft.Python.Analysis.Analyzer.Evaluation;
 using Microsoft.Python.Analysis.Diagnostics;
 using DiagnosticSource = Microsoft.Python.Analysis.Diagnostics.DiagnosticSource;
 using Microsoft.Python.Analysis.Values;
@@ -333,7 +334,8 @@ namespace Microsoft.Python.Analysis.Types {
             }
 
             if (arg.ValueIsDefault) {
-                using (Eval.OpenScope(DeclaringModule.GlobalScope)) {
+                using (Eval.OpenScope(DeclaringModule.GlobalScope))
+                using ((Eval as ExpressionEval)?.OpenCode(false)) {
                     return Eval.GetValueFromExpression(arg.ValueExpression, lookupOptions) ?? Eval.UnknownType;
                 }
             }

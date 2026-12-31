@@ -145,15 +145,13 @@ namespace Microsoft.Python.Analysis.Analyzer.Handlers {
             //   x = 2
             //   from A import * # brings another x
             //   x = 3
-            var references = v.References.Where(r => r.DocumentUri == Module.Uri).ToArray();
-            if (references.Length == 0) {
-                // No references to the variable in this file - the variable 
-                // is imported from another module. OK to overwrite.
+            var definition = v.Definition;
+            if (definition.DocumentUri != Module.Uri) {
+                // The variable is imported from another module. OK to overwrite.
                 return true;
             }
 
-            var firstAssignmentPosition = references.Min(r => r.Span.ToIndexSpan(Ast).Start);
-            return firstAssignmentPosition < importPosition;
+            return definition.Span.ToIndexSpan(Ast).Start < importPosition;
         }
 
         private IMember GetValueFromImports(PythonVariableModule parentModule, IImportChildrenSource childrenSource, string memberName) {

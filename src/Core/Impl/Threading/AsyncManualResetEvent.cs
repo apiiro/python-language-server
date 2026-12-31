@@ -18,6 +18,7 @@ using System.Threading.Tasks;
 
 namespace Microsoft.Python.Core {
     public sealed class AsyncManualResetEvent {
+        private readonly TaskCreationOptions _options;
         private TaskCompletionSource<bool> _tcs;
         public Task WaitAsync() => _tcs.Task;
         public void Set() => _tcs.TrySetResult(true);
@@ -48,8 +49,9 @@ namespace Microsoft.Python.Core {
             }
         }
 
-        public AsyncManualResetEvent() {
-            _tcs = new TaskCompletionSource<bool>();
+        public AsyncManualResetEvent(bool runContinuationsAsynchronously = false) {
+            _options = runContinuationsAsynchronously ? TaskCreationOptions.RunContinuationsAsynchronously : TaskCreationOptions.None;
+            _tcs = new TaskCompletionSource<bool>(_options);
         }
 
         public void Reset() {
@@ -59,7 +61,7 @@ namespace Microsoft.Python.Core {
                     return;
                 }
 
-                if (Interlocked.CompareExchange(ref _tcs, new TaskCompletionSource<bool>(), tcs) == tcs) {
+                if (Interlocked.CompareExchange(ref _tcs, new TaskCompletionSource<bool>(_options), tcs) == tcs) {
                     return;
                 }
             }

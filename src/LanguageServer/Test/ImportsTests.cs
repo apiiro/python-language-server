@@ -14,14 +14,18 @@
 // permissions and limitations under the License.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
+using FluentAssertions;
 using Microsoft.Python.Analysis.Analyzer;
 using Microsoft.Python.Analysis.Documents;
 using Microsoft.Python.Analysis.Tests.FluentAssertions;
 using Microsoft.Python.Analysis.Types;
 using Microsoft.Python.Core.Text;
 using Microsoft.Python.LanguageServer.Completion;
+using Microsoft.Python.LanguageServer.Protocol;
 using Microsoft.Python.LanguageServer.Sources;
 using Microsoft.Python.LanguageServer.Tests.FluentAssertions;
 using Microsoft.Python.Parsing.Tests;
@@ -796,6 +800,91 @@ module.";
 
             comps = cs.GetCompletions(analysisInPackage, new SourceLocation(2, 8));
             comps.Should().HaveLabels("Y");
+        }
+
+        [DataTestMethod, Priority(0)]
+        [DataRow("backend")]
+        [DataRow("backend/src")]
+        [DataRow("user-service")]
+        [DataRow("services/user-service/src")]
+        public async Task ImportFromFolderInsideWorkspace(string folder) {
+            var modelsUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "app", "models.py"), "class User: pass");
+            var absoluteUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "app", "api", "users.py"), "from app.models import User");
+            var moduleUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "app", "api", "groups.py"), "from app import models\nuser = models.User()");
+            var relativeUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "app", "api", "roles.py"), "from ..models import User");
+            var mainUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "main.py"), "import app.models\nuser = app.models.User()");
+
+            await CreateServicesAsync(PythonVersions.LatestAvailable3X);
+            var refs = await OpenAndFindReferencesAsync(modelsUri, new SourceLocation(1, 7));
+
+            refs.Select(r => (r.uri, r.range.start.line, r.range.start.character)).Should().BeEquivalentTo(
+                (modelsUri, 0, 6), (absoluteUri, 0, 23), (moduleUri, 1, 14), (relativeUri, 0, 21), (mainUri, 1, 18));
+        }
+
+        [DataTestMethod, Priority(0)]
+        [DataRow("app", "from app.models import User")]
+        [DataRow("", "from models import User")]
+        public async Task ImportFromFoldersWithSameModules(string package, string code) {
+            var uris = new List<(Uri models, Uri api)>();
+            foreach (var folder in new[] { "orders", "user-service", "payment-service" }) {
+                uris.Add((
+                    await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, package, "models.py"), "class User: pass"),
+                    await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, package, "api.py"), code)
+                ));
+            }
+
+            await CreateServicesAsync(PythonVersions.LatestAvailable3X);
+            foreach (var (models, api) in uris) {
+                var refs = await OpenAndFindReferencesAsync(models, new SourceLocation(1, 7));
+                refs.Select(r => r.uri).Should().BeEquivalentTo(models, api);
+            }
+        }
+
+        [DataTestMethod, Priority(0)]
+        [DataRow("folder", "billing.py", true)]
+        [DataRow("folder", "stripe/client.py", true)]
+        [DataRow("package", "billing.py", true)]
+        [DataRow("package", "reports/billing.py", true)]
+        [DataRow("package", "stripe/client.py", false)]
+        public async Task ImportByOneNameFromFolderInsideWorkspace(string folder, string file, bool isFound) {
+            if (folder == "package") {
+                await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "__init__.py"), string.Empty);
+            }
+            var stripeUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, "stripe", "__init__.py"), "class Charge: pass");
+            var fileUri = await TestData.CreateTestSpecificFileAsync(Path.Combine(folder, file), "from stripe import Charge");
+
+            await CreateServicesAsync(PythonVersions.LatestAvailable3X);
+            var refs = await OpenAndFindReferencesAsync(stripeUri, new SourceLocation(1, 7));
+
+            refs.Any(r => r.uri == fileUri).Should().Be(isFound);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ImportByOneNameInModuleWithSameName() {
+            var modelsUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("backend", "models.py"), "class User: pass");
+            var apiModelsUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("backend", "api", "models.py"), "from models import User");
+
+            await CreateServicesAsync(PythonVersions.LatestAvailable3X);
+            var refs = await OpenAndFindReferencesAsync(modelsUri, new SourceLocation(1, 7));
+
+            refs.Select(r => r.uri).Should().BeEquivalentTo(modelsUri, apiModelsUri);
+        }
+
+        [TestMethod, Priority(0)]
+        public async Task ImportFromWorkspaceRootBeforeFolderInside() {
+            var rootUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("app", "models.py"), "class User: pass");
+            var folderUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("backend", "app", "models.py"), "class User: pass");
+            var apiUri = await TestData.CreateTestSpecificFileAsync(Path.Combine("backend", "app", "api.py"), "from app.models import User");
+
+            await CreateServicesAsync(PythonVersions.LatestAvailable3X);
+            (await OpenAndFindReferencesAsync(rootUri, new SourceLocation(1, 7))).Select(r => r.uri).Should().BeEquivalentTo(rootUri, apiUri);
+            (await OpenAndFindReferencesAsync(folderUri, new SourceLocation(1, 7))).Select(r => r.uri).Should().BeEquivalentTo(folderUri);
+        }
+
+        private async Task<Reference[]> OpenAndFindReferencesAsync(Uri uri, SourceLocation location) {
+            var document = Services.GetService<IRunningDocumentTable>().OpenDocument(uri, null);
+            await document.GetAnalysisAsync(-1);
+            return await new ReferenceSource(Services).FindAllReferencesAsync(uri, location, ReferenceSearchOptions.All);
         }
 
         [TestMethod, Priority(0)]

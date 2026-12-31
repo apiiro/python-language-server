@@ -311,6 +311,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
             if (!entry.CanUpdateAnalysis(version, out module, out ast, out currentAnalysis)) {
                 if (IsAnalyzedLibraryInLoop(node, currentAnalysis)) {
                     // Library analysis exists, don't analyze again
+                    MarkNodeWalked(node);
                     return false;
                 }
                 if (ast == null) {
@@ -321,6 +322,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
                         return false;
                     }
                     //Debug.Fail($"Library module {module.Name} of type {module.ModuleType} has been analyzed already!");
+                    MarkNodeWalked(node);
                     return false;
                 }
 
@@ -333,7 +335,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
         private void AnalyzeEntry(IDependencyChainNode<PythonAnalyzerEntry> node, PythonAnalyzerEntry entry, IPythonModule module, PythonAst ast, int version) {
             // Now run the analysis.
             var analyzable = module as IAnalyzable;
-            analyzable?.NotifyAnalysisBegins();
+            var analysisNumber = analyzable?.NotifyAnalysisBegins() ?? 0;
 
             Debug.Assert(ast != null);
             var analysis = DoAnalyzeEntry(node, module, ast, version);
@@ -341,11 +343,15 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
             if (analysis != null) {
                 analyzable?.NotifyAnalysisComplete(analysis);
-                entry.TrySetAnalysis(analysis, version);
-
-                if (module.ModuleType == ModuleType.User) {
-                    var linterDiagnostics = _analyzer.LintModule(module);
-                    _diagnosticsService?.Replace(entry.Module.Uri, linterDiagnostics, DiagnosticSource.Linter);
+                try {
+                    // Linter records references too, so it runs before those who wait for the analysis continue.
+                    if (module.ModuleType == ModuleType.User) {
+                        var linterDiagnostics = _analyzer.LintModule(module);
+                        _diagnosticsService?.Replace(entry.Module.Uri, linterDiagnostics, DiagnosticSource.Linter);
+                    }
+                    analyzable?.NotifyReferencesComplete(analysisNumber);
+                } finally {
+                    entry.TrySetAnalysis(analysis, version);
                 }
             }
         }

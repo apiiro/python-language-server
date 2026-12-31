@@ -147,7 +147,9 @@ namespace Microsoft.Python.Analysis.Analyzer.Evaluation {
             }
 
             var forwardRefExpr = AstUtilities.TryCreateExpression(forwardRefStr, Interpreter.LanguageVersion);
-            return GetValueFromExpression(forwardRefExpr, lookupOptions);
+            using (OpenCode(false)) {
+                return GetValueFromExpression(forwardRefExpr, lookupOptions);
+            }
         }
 
         private IReadOnlyList<IMember> EvaluateCallArgs(CallExpression expr, LookupOptions lookupOptions = LookupOptions.Normal) {

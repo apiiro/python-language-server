@@ -235,6 +235,10 @@ namespace Microsoft.Python.Analysis.Core.DependencyResolution {
                 return new ModuleImport(ChildrenSource.Empty, builtin.Name, builtin.FullModuleName, null, null, -1, true, true);
             }
 
+            if (TryFindImportFromParentFolders(lastEdge, fullNameList, out var parentFolderImport)) {
+                return parentFolderImport;
+            }
+
             // Special case for sys.modules
             // If import wasn't found, but first parts of the import point to a module,
             // it is possible that module defines a member that is also a module
@@ -264,6 +268,35 @@ namespace Microsoft.Python.Analysis.Core.DependencyResolution {
             }
 
             return new ImportNotFound(string.Join(".", fullNameList));
+        }
+
+        /// <summary>
+        /// Searches the folder of the importing module and then its parent folders, the nearest first. Any of them can be
+        /// where the code runs from, such as 'backend' for 'from app.models import User' in backend/app/api.py.
+        /// </summary>
+        private bool TryFindImportFromParentFolders(in Edge moduleEdge, in List<string> fullNameList, out IImportChildrenSource searchResult) {
+            searchResult = default;
+            if (moduleEdge.IsEmpty || moduleEdge.IsNonRooted || IsLibraryPath(moduleEdge.FirstEdge.End.Name)) {
+                return false;
+            }
+
+            for (var edge = moduleEdge; !edge.Previous.IsFirst; edge = edge.Previous) {
+                var folderEdge = edge.Previous;
+                if (!TryFindName(folderEdge, fullNameList, out var lastEdge)) {
+                    continue;
+                }
+
+                // A module does not import itself, and 'import stripe' in the folder 'stripe' of a package is the library.
+                if (lastEdge.End == edge.End && (edge.End.IsModule || IsInitPyModule(folderEdge.End, out _))) {
+                    continue;
+                }
+
+                if (TryGetSearchResults(lastEdge, out searchResult)) {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         public IImportSearchResult GetImportsFromRelativePath(in string modulePath, in int parentCount, in IEnumerable<string> relativePath) {
@@ -755,28 +788,36 @@ namespace Microsoft.Python.Analysis.Core.DependencyResolution {
                 return false;
             }
 
-            var rootIndex = 0;
-            while (rootIndex < _roots.Count) {
-                var rootPath = _roots[rootIndex].Name;
-                if (PathUtils.PathStartsWith(normalizedPath, rootPath) && IsRootedPathEndsWithValidNames(normalizedPath, rootPath.Length)) {
-                    break;
-                }
-
-                rootIndex++;
+            // Allow folders that no import can name only if no root has the file otherwise: such a folder can be a root itself, as 'stdlib/2and3' is.
+            if (!TryFindRoot(normalizedPath, _roots.Count, false, out var rootIndex) && !TryFindRoot(normalizedPath, _userRootsCount, true, out rootIndex)) {
+                return MatchNodePathInNonRooted(normalizedPath, out lastEdge, out unmatchedPathSpan);
             }
 
-            // Search for module in root, or in 
-            return rootIndex < _roots.Count
-                ? MatchNodePath(normalizedPath, rootIndex, out lastEdge, out unmatchedPathSpan)
-                : MatchNodePathInNonRooted(normalizedPath, out lastEdge, out unmatchedPathSpan);
+            return MatchNodePath(normalizedPath, rootIndex, out lastEdge, out unmatchedPathSpan);
         }
 
-        private static bool IsRootedPathEndsWithValidNames(string rootedPath, int start) {
+        private bool TryFindRoot(string normalizedPath, int rootsCount, bool allowAnyFolder, out int rootIndex) {
+            for (rootIndex = 0; rootIndex < rootsCount; rootIndex++) {
+                var rootPath = _roots[rootIndex].Name;
+                if (PathUtils.PathStartsWith(normalizedPath, rootPath) && IsRootedPathEndsWithValidNames(normalizedPath, rootPath.Length, allowAnyFolder)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <param name="allowAnyFolder">
+        /// Allows folders that no import can name, such as 'user-service': the code in them imports from inside the folder.
+        /// Only a dot is not allowed, since it separates the names in the full name of a module.
+        /// </param>
+        private static bool IsRootedPathEndsWithValidNames(string rootedPath, int start, bool allowAnyFolder) {
             var nameSpan = (start: 0, length: start);
             var modulePathLength = GetModuleNameEnd(rootedPath); // exclude extension
 
             while (rootedPath.TryGetNextNonEmptySpan(Path.DirectorySeparatorChar, modulePathLength, ref nameSpan)) {
-                if (!IsValidIdentifier(rootedPath, nameSpan.start, nameSpan.length)) {
+                if (!IsValidIdentifier(rootedPath, nameSpan.start, nameSpan.length) &&
+                    (!allowAnyFolder || rootedPath.IndexOf('.', nameSpan.start, nameSpan.length) != -1)) {
                     return false;
                 }
             }

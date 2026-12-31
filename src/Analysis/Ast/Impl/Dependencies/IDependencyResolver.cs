@@ -28,7 +28,16 @@ namespace Microsoft.Python.Analysis.Dependencies {
         int Remove(in TKey key);
         int RemoveKeys(in ImmutableArray<TKey> keys);
 
+        /// <summary>
+        /// Returns values that have to be walked: new and changed ones, and those that depend on them.
+        /// </summary>
+        ImmutableArray<TValue> GetPendingValues();
+
         IDependencyChainWalker<TKey, TValue> CreateWalker();
+
+        /// <summary>
+        /// Creates a walker unless the graph has changed since the version. If there is nothing to walk, the walker is empty.
+        /// </summary>
         bool TryCreateWalker(in int version, in int walkerDepthLimit, out IDependencyChainWalker<TKey, TValue> walker);
     }
 }

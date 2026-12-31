@@ -26,7 +26,6 @@ using Microsoft.Python.Analysis.Types;
 using Microsoft.Python.Core;
 using Microsoft.Python.Core.IO;
 using Microsoft.Python.Core.Text;
-using Microsoft.Python.LanguageServer.Documents;
 using Microsoft.Python.LanguageServer.Protocol;
 
 namespace Microsoft.Python.LanguageServer.Sources {
@@ -36,14 +35,16 @@ namespace Microsoft.Python.LanguageServer.Sources {
     }
 
     internal sealed class ReferenceSource {
-        private const int FindReferencesAnalysisTimeout = 10000;
+        private const int DefaultAnalysisTimeout = 10000;
         private readonly IServiceContainer _services;
         private readonly long _maxCandidateFileSize;
         private readonly FileIdentifierCache _fileIdentifiers;
+        private readonly int _analysisTimeout;
 
-        public ReferenceSource(IServiceContainer services, long maxCandidateFileSize = 0, FileIdentifierCache fileIdentifiers = null) {
+        public ReferenceSource(IServiceContainer services, long maxCandidateFileSize = 0, FileIdentifierCache fileIdentifiers = null, int analysisTimeout = DefaultAnalysisTimeout) {
             _services = services;
             _maxCandidateFileSize = maxCandidateFileSize;
+            _analysisTimeout = analysisTimeout;
             _fileIdentifiers = fileIdentifiers ?? new FileIdentifierCache(services.GetService<IFileSystem>());
         }
 
@@ -51,7 +52,15 @@ namespace Microsoft.Python.LanguageServer.Sources {
             if (uri == null) {
                 return Array.Empty<Reference>();
             }
-            var analysis = await Document.GetAnalysisAsync(uri, _services, FindReferencesAnalysisTimeout, cancellationToken);
+
+            var wait = new AnalysisWait(_services, _analysisTimeout);
+            var references = await FindAllReferencesAsync(uri, location, options, wait, cancellationToken);
+            wait.LogIfIncomplete();
+            return references;
+        }
+
+        private async Task<Reference[]> FindAllReferencesAsync(Uri uri, SourceLocation location, ReferenceSearchOptions options, AnalysisWait wait, CancellationToken cancellationToken) {
+            var analysis = await wait.GetCompleteAnalysisAsync(uri, cancellationToken);
 
             var definitionSource = new DefinitionSource(_services);
             var definition = definitionSource.FindDefinition(analysis, location, out var definingMember);
@@ -76,22 +85,22 @@ namespace Microsoft.Python.LanguageServer.Sources {
             // If it is an implicitly declared variable, such as function or a class
             // then the location is invalid and the module is null. Use current module.
             if (!string.IsNullOrEmpty(name) && (declaringModule.ModuleType == ModuleType.User || options == ReferenceSearchOptions.All)) {
-                return await FindAllReferencesAsync(name, declaringModule, rootDefinition, location, definitionSource, cancellationToken);
+                return await FindAllReferencesAsync(name, declaringModule, rootDefinition, location, definitionSource, wait, cancellationToken);
             }
             return Array.Empty<Reference>();
         }
 
         private async Task<Reference[]> FindAllReferencesAsync(string name, IPythonModule declaringModule, ILocatedMember rootDefinition, SourceLocation location, DefinitionSource definitionSource,
-            CancellationToken cancellationToken) {
+            AnalysisWait wait, CancellationToken cancellationToken) {
             var candidateFiles = ScanClosedFiles(name, cancellationToken);
             var reloadRootDefinition = false;
 
             if (candidateFiles.Count > 0) {
-                reloadRootDefinition = await AnalyzeFiles(declaringModule.Interpreter.ModuleResolution, candidateFiles, cancellationToken);
+                reloadRootDefinition = await AnalyzeFiles(declaringModule.Interpreter.ModuleResolution, candidateFiles, wait, cancellationToken);
             }
 
             if (reloadRootDefinition) {
-                var analysis = await Document.GetAnalysisAsync(declaringModule.Uri, _services, FindReferencesAnalysisTimeout, cancellationToken);
+                var analysis = await wait.GetCompleteAnalysisAsync(declaringModule.Uri, cancellationToken);
                 var definition = definitionSource.FindDefinition(analysis, location, out var definingMember);
                 if (definition == null) {
                     return Array.Empty<Reference>();
@@ -119,55 +128,38 @@ namespace Microsoft.Python.LanguageServer.Sources {
             var files = new List<(Uri, long)>();
             var identifiers = FileIdentifierCache.GetIdentifiers(name);
 
-            foreach (var filePath in fs.GetFiles(root, "*.py", SearchOption.AllDirectories).Select(Path.GetFullPath)) {
+            foreach (var file in _fileIdentifiers.GetPythonFiles(root, IsExcluded, cancellationToken).Where(f => f.ContainsAll(identifiers))) {
                 try {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    // Exclude files that are inside interpreter paths such as when
-                    // virtual environment is inside the user workspace folder.
-                    var fileDirectory = Path.GetDirectoryName(filePath);
-                    if (interpreterPaths.Any(p => fs.IsPathUnderRoot(p, fileDirectory))) {
-                        continue;
-                    }
-
-                    var uri = new Uri(filePath);
-                    var doc = rdt.GetDocument(uri);
-                    if (doc != null) {
-                        continue;
-                    }
-
-                    long? fileSize = null;
-                    if (_maxCandidateFileSize > 0) {
-                        fileSize = fs.FileSize(filePath);
-                        if (fileSize > _maxCandidateFileSize) {
-                            continue;
-                        }
-                    }
-
-                    if (_fileIdentifiers.ContainsAll(filePath, identifiers)) {
-                        files.Add((uri, fileSize ?? fs.FileSize(filePath)));
+                    var uri = new Uri(file.Path);
+                    if (rdt.GetDocument(uri) == null) {
+                        files.Add((uri, fs.FileSize(file.Path)));
                     }
                 } catch (IOException) { } catch (UnauthorizedAccessException) { }
             }
 
             return files;
+
+            bool IsExcluded(string filePath) {
+                // Exclude files that are inside interpreter paths such as when
+                // virtual environment is inside the user workspace folder.
+                var fileDirectory = Path.GetDirectoryName(filePath);
+                return interpreterPaths.Any(p => fs.IsPathUnderRoot(p, fileDirectory)) ||
+                       (_maxCandidateFileSize > 0 && fs.FileSize(filePath) > _maxCandidateFileSize);
+            }
         }
 
-        private async Task<bool> AnalyzeFiles(IModuleManagement moduleManagement, IEnumerable<(Uri path, long fileSize)> files, CancellationToken cancellationToken) {
-            var analysisTasks = new List<Task>();
+        private async Task<bool> AnalyzeFiles(IModuleManagement moduleManagement, IEnumerable<(Uri path, long fileSize)> files, AnalysisWait wait, CancellationToken cancellationToken) {
+            var documents = new List<IDocument>();
             foreach (var (path, fileSize) in files) {
                 if (moduleManagement.TryAddModulePath(path.ToAbsolutePath(), fileSize, false, out var fullName)) {
-                    var module = moduleManagement.GetOrLoadModule(fullName);
-                    if (module is IDocument document) {
-                        analysisTasks.Add(document.GetAnalysisAsync(cancellationToken: cancellationToken));
+                    if (moduleManagement.GetOrLoadModule(fullName) is IDocument document) {
+                        documents.Add(document);
                     }
                 }
             }
 
-            if (analysisTasks.Count > 0) {
-                await Task.WhenAll(analysisTasks);
-            }
-
-            return analysisTasks.Count > 0;
+            await wait.ForDocumentsAsync(documents, cancellationToken);
+            return documents.Count > 0;
         }
     }
 }

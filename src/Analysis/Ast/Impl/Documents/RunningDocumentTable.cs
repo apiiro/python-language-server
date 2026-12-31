@@ -14,6 +14,7 @@
 // permissions and limitations under the License.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -32,7 +33,8 @@ namespace Microsoft.Python.Analysis.Documents {
     /// "https://docs.microsoft.com/en-us/visualstudio/extensibility/internals/running-document-table"/>
     /// </summary>
     public sealed class RunningDocumentTable : IRunningDocumentTable, IDisposable {
-        private readonly Dictionary<Uri, DocumentEntry> _documentsByUri = new Dictionary<Uri, DocumentEntry>();
+        // It changes only inside of the lock.
+        private readonly ConcurrentDictionary<Uri, DocumentEntry> _documentsByUri = new ConcurrentDictionary<Uri, DocumentEntry>();
         private readonly IServiceContainer _services;
         private readonly ILogger _log;
         private readonly object _lock = new object();
@@ -144,11 +146,10 @@ namespace Microsoft.Python.Analysis.Documents {
             return document;
         }
 
-        public IDocument GetDocument(Uri documentUri) {
-            lock (_lock) {
-                return _documentsByUri.TryGetValue(documentUri, out var entry) ? entry.Document : null;
-            }
-        }
+        // Doesn't take the lock: the diagnostics service calls this inside of its own lock, and closing
+        // a document calls the diagnostics service inside of the lock of this table.
+        public IDocument GetDocument(Uri documentUri)
+            => _documentsByUri.TryGetValue(documentUri, out var entry) ? entry.Document : null;
 
         public int LockDocument(Uri uri) {
             lock (_lock) {
@@ -184,7 +185,7 @@ namespace Microsoft.Python.Analysis.Documents {
                     entry.LockCount--;
 
                     if (entry.LockCount == 0) {
-                        _documentsByUri.Remove(documentUri);
+                        _documentsByUri.TryRemove(documentUri, out _);
                         removed = true;
                         entry.Document.Dispose();
                     }
@@ -206,7 +207,7 @@ namespace Microsoft.Python.Analysis.Documents {
                 _documentsByUri.Split(kvp => kvp.Value.Document.IsOpen, out opened, out closed);
 
                 foreach (var (uri, entry) in closed) {
-                    _documentsByUri.Remove(uri);
+                    _documentsByUri.TryRemove(uri, out _);
                     entry.Document.Dispose();
                 }
             }

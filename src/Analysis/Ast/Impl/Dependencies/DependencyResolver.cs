@@ -141,6 +141,15 @@ namespace Microsoft.Python.Analysis.Dependencies {
             }
         }
 
+        public ImmutableArray<TValue> GetPendingValues() {
+            lock (_syncObj) {
+                return ImmutableArray<TValue>.Create(_vertices
+                    .Where(v => v != null && (v.IsPending || !v.IsWalked))
+                    .Select(v => v.Value)
+                    .ToArray());
+            }
+        }
+
         private void Update(in TKey key, in TValue value, in bool isRoot, in ImmutableArray<TKey> incomingKeys, in int index) {
             var version = Interlocked.Increment(ref _version);
 
@@ -213,7 +222,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
             }
 
             // Iterate original graph to get starting vertices
-            if (!TryFindMissingDependencies(vertices, walkingGraph, version, out var missingKeys)) {
+            if (!TryFindMissingDependencies(vertices, walkingGraph, depths, version, out var missingKeys)) {
                 walker = default;
                 return false;
             }
@@ -221,6 +230,18 @@ namespace Microsoft.Python.Analysis.Dependencies {
             foreach (var vertex in walkingGraph) {
                 vertex.Seal();
                 vertex.SecondPass?.Seal();
+            }
+
+            // A walk can stop before it reaches the dependents of a vertex that it has walked. Next walker has to include them.
+            lock (_syncObj) {
+                if (version != _version) {
+                    walker = default;
+                    return false;
+                }
+
+                foreach (var vertex in walkingGraph) {
+                    vertex.DependencyVertex.MarkPending(version);
+                }
             }
 
             var affectedValues = walkingGraph.Select(v => v.DependencyVertex.Value);
@@ -290,17 +311,12 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             for (var index = 0; index < vertices.Count; index++) {
                 var vertex = vertices[index];
-                if (vertex == null || vertex.IsWalked || !ReachableFromRoot(depths, index)) {
+                if (vertex == null || vertex.IsWalked && !vertex.IsPending || !ReachableFromRoot(depths, index)) {
                     continue;
                 }
 
                 var node = new WalkingVertex<TKey, TValue>(vertices[index]);
                 nodesByVertexIndex[index] = node;
-            }
-
-            if (nodesByVertexIndex.Count == 0) {
-                analysisGraph = default;
-                return false;
             }
 
             var queue = new Queue<WalkingVertex<TKey, TValue>>(nodesByVertexIndex.Values);
@@ -537,7 +553,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
             }
         }
 
-        private bool TryFindMissingDependencies(in ImmutableArray<DependencyVertex<TKey, TValue>> vertices, in ImmutableArray<WalkingVertex<TKey, TValue>> walkingGraph, int version, out ImmutableArray<TKey> missingKeys) {
+        private bool TryFindMissingDependencies(in ImmutableArray<DependencyVertex<TKey, TValue>> vertices, in ImmutableArray<WalkingVertex<TKey, TValue>> walkingGraph, in ImmutableArray<int> depths, int version, out ImmutableArray<TKey> missingKeys) {
             var haveMissingDependencies = new bool[vertices.Count];
             var queue = new Queue<DependencyVertex<TKey, TValue>>();
             var missingIndicesHashSet = new HashSet<int>();
@@ -589,7 +605,8 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             lock (_syncObj) {
                 foreach (var (key, index) in _keys) {
-                    if (missingIndicesHashSet.Contains(index)/* && depths[index] <= walkerDepthLimit*/) {
+                    // If there is nothing to walk, only vertices that are reachable from the root matter.
+                    if (missingIndicesHashSet.Contains(index) && (walkingGraph.Count > 0 || depths[index] != -1)/* && depths[index] <= walkerDepthLimit*/) {
                         missingKeys = missingKeys.Add(key);
                     }
                 }
@@ -646,6 +663,10 @@ namespace Microsoft.Python.Analysis.Dependencies {
                         foreach (var vertex in _startingVertices) {
                             _ppc.Produce(new DependencyChainNode(this, vertex, _depths[vertex.DependencyVertex.Index]));
                         }
+
+                        if (_remaining == 0) {
+                            _ppc.Produce(null);
+                        }
                     }
 
                     ppc = _ppc;
@@ -697,6 +718,7 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
         private sealed class DependencyChainNode : IDependencyChainNode<TValue> {
             private readonly WalkingVertex<TKey, TValue> _vertex;
+            private readonly int _version;
             private DependencyChainWalker _walker;
             public TValue Value => _vertex.DependencyVertex.Value;
             public int VertexDepth { get; }
@@ -707,13 +729,14 @@ namespace Microsoft.Python.Analysis.Dependencies {
 
             public DependencyChainNode(DependencyChainWalker walker, WalkingVertex<TKey, TValue> vertex, int depth) {
                 _walker = walker;
+                _version = walker.Version;
                 _vertex = vertex;
                 VertexDepth = depth;
             }
 
             public void MarkWalked() {
                 if (_vertex.SecondPass == null) {
-                    _vertex.DependencyVertex.MarkWalked();
+                    _vertex.DependencyVertex.MarkWalked(_version);
                 }
             }
 

@@ -44,6 +44,7 @@ namespace Microsoft.Python.LanguageServer.Implementation {
 
         public void DidChangeWatchedFiles(DidChangeWatchedFilesParams @params) {
             _disposableBag.ThrowIfDisposed();
+            _fileIdentifiers.Reset();
             foreach (var c in @params.changes.MaybeEnumerate()) {
                 switch (c.type) {
                     case FileChangeType.Deleted:
@@ -56,6 +57,7 @@ namespace Microsoft.Python.LanguageServer.Implementation {
         public void DidCloseTextDocument(DidCloseTextDocumentParams @params) {
             _disposableBag.ThrowIfDisposed();
             var uri = @params.textDocument.uri;
+            _fileIdentifiers.Reset();
             _rdt.CloseDocument(uri);
             _indexManager.ProcessClosedFile(uri.AbsolutePath);
         }

@@ -40,7 +40,8 @@ namespace Microsoft.Python.Analysis.Analyzer {
         private readonly Dictionary<AnalysisModuleKey, PythonAnalyzerEntry> _analysisEntries = new Dictionary<AnalysisModuleKey, PythonAnalyzerEntry>();
         private readonly DisposeToken _disposeToken = DisposeToken.Create<PythonAnalyzer>();
         private readonly object _syncObj = new object();
-        private readonly AsyncManualResetEvent _analysisCompleteEvent = new AsyncManualResetEvent();
+        // It changes inside of the lock, so those who wait for it continue on another thread.
+        private readonly AsyncManualResetEvent _analysisCompleteEvent = new AsyncManualResetEvent(true);
         private readonly Action<Task> _startNextSession;
         private readonly ProgressReporter _progress;
         private readonly ILogger _log;
@@ -49,6 +50,8 @@ namespace Microsoft.Python.Analysis.Analyzer {
         private PythonAnalyzerSession _currentSession;
         private PythonAnalyzerSession _nextSession;
         private bool _forceGCOnNextSession;
+        private Task _lateAnalysis; // Wait for its completion has run out.
+        private int _removalVersion; // Version of the graph after the last removal of a module.
 
         public PythonAnalyzer(IServiceContainer services) {
             _services = services;
@@ -69,6 +72,38 @@ namespace Microsoft.Python.Analysis.Analyzer {
         public Task WaitForCompleteAnalysisAsync(CancellationToken cancellationToken = default)
             => _analysisCompleteEvent.WaitAsync(cancellationToken);
 
+        public async Task<bool> WaitForCompleteAnalysisAsync(int waitTime, bool isFullWait, CancellationToken cancellationToken) {
+            var completion = _analysisCompleteEvent.WaitAsync();
+            if (completion.IsCompleted || completion == Volatile.Read(ref _lateAnalysis)) {
+                return completion.IsCompleted;
+            }
+
+            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)) {
+                await Task.WhenAny(completion, Task.Delay(waitTime, cts.Token));
+                cts.Cancel();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (completion.IsCompleted) {
+                return true;
+            }
+
+            if (isFullWait) {
+                Volatile.Write(ref _lateAnalysis, completion);
+            }
+
+            return false;
+        }
+
+        public int GetPendingUserFilesCount() {
+            var pending = _dependencyResolver.GetPendingValues().ToHashSet();
+            lock (_syncObj) {
+                return _analysisEntries.Values
+                    .ExcludeDefault()
+                    .Count(e => e.IsUserModule && (e.IsAnalysisPending || pending.Contains(e)));
+            }
+        }
+
         public async Task<IDocumentAnalysis> GetAnalysisAsync(IPythonModule module, int waitTime, CancellationToken cancellationToken) {
             var entry = GetOrCreateAnalysisEntry(module, out _);
 
@@ -78,7 +113,6 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
             using (var timeoutCts = new CancellationTokenSource(waitTime))
             using (var cts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token, cancellationToken)) {
-                cts.CancelAfter(waitTime);
                 var timeoutToken = timeoutCts.Token;
                 return await GetAnalysisAsync(entry, timeoutToken, cts.Token);
             }
@@ -104,17 +138,27 @@ namespace Microsoft.Python.Analysis.Analyzer {
         public void InvalidateAnalysis(IPythonModule module) {
             lock (_syncObj) {
                 var entry = GetOrCreateAnalysisEntry(module, out _);
-                entry.Invalidate(_version + 1);
+                // The parse of the module starts before this call, so the analysis of its content can be requested, or even complete, already.
+                if (entry.BufferVersion < ((IDocument)module).Version) {
+                    entry.Invalidate(_version + 1);
+                }
+
+                if (entry.IsParsing) {
+                    _analysisCompleteEvent.Reset();
+                }
             }
         }
 
         public void RemoveAnalysis(IPythonModule module) {
-            AnalysisModuleKey key;
             lock (_syncObj) {
-                key = new AnalysisModuleKey(module);
+                var key = new AnalysisModuleKey(module);
                 _analysisEntries.Remove(key);
+                _removalVersion = _dependencyResolver.Remove(key);
+                // A file that is closed before it is parsed gets no session that reports the end.
+                if (IsIdle() && GetPendingEntries().Length == 0) {
+                    _analysisCompleteEvent.Set();
+                }
             }
-            _dependencyResolver.Remove(key);
         }
 
         public void EnqueueDocumentForAnalysis(IPythonModule module, ImmutableArray<IPythonModule> analysisDependencies) {
@@ -157,7 +201,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
             var invalidate = entry.Invalidate(module, ast, bufferVersion, version, out var dependencies);
             if (invalidate) {
-                AnalyzeDocument(key, entry, dependencies);
+                AnalyzeDocument(key, entry, dependencies, bufferVersion);
             }
         }
 
@@ -210,56 +254,61 @@ namespace Microsoft.Python.Analysis.Analyzer {
         #endregion
 
         internal async Task<bool> RaiseAnalysisCompleteAsync(int moduleCount, double msElapsed) {
-            var notAllAnalyzed = false;
-            lock (_syncObj) {
-                if (_nextSession != null || _currentSession?.IsCompleted == false) {
-                    return false; // There are active or pending sessions.    
-                }
+            // Attempt to see if within reasonable time new session starts
+            // This is a workaround since there may still be concurrency issues
+            // When module analysis session gets canceled and module never re-queued.
+            // We don't want to prevent event from firing when this [rarely] happens.
+            var attempts = 20;
+            while (true) {
+                lock (_syncObj) {
+                    // Check sessions first. If modules import each other, all of them are analyzed after the first pass, but the session isn't over.
+                    if (!IsIdle()) {
+                        return false; // There are active or pending sessions.
+                    }
 
-                var notAnalyzed = _analysisEntries.Values
-                    .ExcludeDefault()
-                    .Where(e => e.NotAnalyzed)
-                    .ToArray();
-
-                notAllAnalyzed = notAnalyzed.Length > 0;
-            }
-
-            if (notAllAnalyzed) {
-                // Attempt to see if within reasonable time new session starts    
-                // This is a workaround since there may still be concurrency issues    
-                // When module analysis session gets canceled and module never re-queued.    
-                // We don't want to prevent event from firing when this [rarely] happens.    
-                for (var i = 0; i < 20; i++) {
-                    await Task.Delay(20);
-                    lock (_syncObj) {
-                        if (_analysisEntries.Values.ExcludeDefault().All(e => !e.NotAnalyzed)) {
-                            break; // Now all modules are analyzed.    
+                    var pending = GetPendingEntries();
+                    if (pending.Any(e => e.IsParsing)) {
+                        attempts = 20; // A parse can take longer, and then a new session starts.
+                    } else if (pending.Length == 0 || attempts-- == 0) {
+                        foreach (var entry in pending) {
+                            entry.IsSkipped = true; // Some modules are never analyzed. Don't wait for them again.
                         }
-                        if (_nextSession != null || _currentSession?.IsCompleted == false) {
-                            return false; // New sessions were created    
-                        }
+
+                        _analysisCompleteEvent.Set();
+                        break;
                     }
                 }
+
+                await Task.Delay(20);
             }
 
-            _analysisCompleteEvent.Set();
             AnalysisComplete?.Invoke(this, new AnalysisCompleteEventArgs(moduleCount, msElapsed));
             return true;
         }
 
-        private void AnalyzeDocument(in AnalysisModuleKey key, in PythonAnalyzerEntry entry, in ImmutableArray<AnalysisModuleKey> dependencies) {
-            _analysisCompleteEvent.Reset();
+        /// <summary>
+        /// Checks that no session is active or pending. A request increases the version before it creates its session.
+        /// </summary>
+        private bool IsIdle()
+            => _nextSession == null && _currentSession?.IsCompleted != false && (_currentSession?.Version ?? 0) == _version;
+
+        private PythonAnalyzerEntry[] GetPendingEntries()
+            => _analysisEntries.Values.ExcludeDefault().Where(e => e.IsParsing || e.NotAnalyzed && !e.IsSkipped).ToArray();
+
+        private void AnalyzeDocument(in AnalysisModuleKey key, in PythonAnalyzerEntry entry, in ImmutableArray<AnalysisModuleKey> dependencies, int bufferVersion = -1) {
             ActivityTracker.StartTracking();
             _log?.Log(TraceEventType.Verbose, $"Analysis of {entry.Module.Name} ({entry.Module.ModuleType}) queued. Dependencies: {string.Join(", ", dependencies.Select(d => d.IsTypeshed ? $"{d.Name} (stub)" : d.Name))}");
 
             var graphVersion = _dependencyResolver.ChangeValue(key, entry, entry.IsUserOrBuiltin, dependencies);
 
             lock (_syncObj) {
+                entry.RequestedVersion = Math.Max(entry.RequestedVersion, bufferVersion);
                 if (_version >= graphVersion) {
                     return;
                 }
 
                 _version = graphVersion;
+                _analysisCompleteEvent.Reset();
                 _currentSession?.Cancel();
             }
 
@@ -285,7 +334,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 }
             }
 
-            if (!_dependencyResolver.TryCreateWalker(graphVersion, 2, out var walker)) {
+            if (!TryCreateWalker(graphVersion, out var walker)) {
                 session = null;
                 return false;
             }
@@ -305,12 +354,31 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
                 if (_currentSession.IsCompleted) {
                     _currentSession = session = CreateSession(walker, null);
+                    if (_nextSession?.Version < session.Version) {
+                        _nextSession = null; // The new session includes its files.
+                    }
+
                     return true;
                 }
 
                 _nextSession = session = CreateSession(walker, analyzeUserModuleOutOfOrder ? entry : null);
                 return analyzeUserModuleOutOfOrder;
             }
+        }
+
+        private bool TryCreateWalker(int version, out IDependencyChainWalker<AnalysisModuleKey, PythonAnalyzerEntry> walker) {
+            while (!_dependencyResolver.TryCreateWalker(version, 2, out walker)) {
+                lock (_syncObj) {
+                    // The graph has changed. A loaded or changed module sends its own request, but nothing follows a removal.
+                    if (_version > version || _removalVersion <= version) {
+                        return false;
+                    }
+
+                    _version = version = _removalVersion;
+                }
+            }
+
+            return true;
         }
 
         private void StartNextSession(Task task) {
@@ -321,7 +389,8 @@ namespace Microsoft.Python.Analysis.Analyzer {
 
             PythonAnalyzerSession session;
             lock (_syncObj) {
-                if (_nextSession == null) {
+                // A newer session can be active already. It starts the next one when it ends.
+                if (_nextSession == null || !_currentSession.IsCompleted) {
                     return;
                 }
 
@@ -339,7 +408,7 @@ namespace Microsoft.Python.Analysis.Analyzer {
                 _forceGCOnNextSession = false;
             }
 
-            return new PythonAnalyzerSession(_services, _progress, _startNextSession, _disposeToken.CancellationToken, walker, _version, entry, forceGC: forceGC);
+            return new PythonAnalyzerSession(_services, _progress, _startNextSession, _disposeToken.CancellationToken, walker, walker?.Version ?? _version, entry, forceGC: forceGC);
         }
 
         private void LoadMissingDocuments(IPythonInterpreter interpreter, IDependencyChainWalker<AnalysisModuleKey, PythonAnalyzerEntry> walker) {

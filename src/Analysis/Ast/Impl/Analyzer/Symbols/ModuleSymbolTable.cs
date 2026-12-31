@@ -96,7 +96,10 @@ namespace Microsoft.Python.Analysis.Analyzer.Symbols {
             // walker is missing from either set.
             _processed.Add(e.Target);
             _evaluators.Remove(e.Target);
-            e.Evaluate();
+            // The first use of the member can be in a function from another module, which evaluates it from there.
+            using (e.Eval.OpenCode(true)) {
+                e.Evaluate();
+            }
         }
     }
 }
